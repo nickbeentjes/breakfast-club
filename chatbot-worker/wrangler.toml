@@ -3,5 +3,28 @@ main = "src/index.ts"
 compatibility_date = "2025-03-20"
 compatibility_flags = ["nodejs_compat_v2"]
 
+# Static UI. Requests that match a file here are served by Cloudflare without
+# running the Worker, so the Worker's CORS/auth/rate-limit code does not apply
+# to them (the page itself contains no secrets).
 [assets]
 directory = "./public"
+
+# Non-secret configuration. See README.md for what each one does.
+[vars]
+# Comma-separated exact origins allowed to call the API cross-origin.
+# Empty = no cross-origin access (the bundled same-origin UI still works).
+ALLOWED_ORIGINS = ""
+# Best-effort in-memory rate limit, applied per client IP and per token.
+RATE_LIMIT_MAX = "20"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+MONGODB_DB = "breakfast-club"
+
+# Secrets are NOT stored in this file. Set each one with `wrangler secret put <NAME>`
+# (for local `wrangler dev`, copy .dev.vars.example to .dev.vars):
+#   TOKEN_MAP            JSON object: bearer token -> projection ("public" | "professional")
+#   OPENAI_API_KEY
+#   MONGODB_URI
+#   GITHUB_TOKEN         audit log target; if any GITHUB_* is missing, auditing is skipped
+#   GITHUB_OWNER
+#   GITHUB_PRIVATE_REPO
+#   AUDIT_HMAC_KEY       optional; switches audit hashes from SHA-256 to HMAC-SHA256

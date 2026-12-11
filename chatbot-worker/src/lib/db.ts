@@ -1,26 +1,25 @@
 import { MongoClient, type Db } from "mongodb";
 
+// One client per isolate, reused across requests.
 let client: MongoClient | null = null;
 
-export async function getDb(mongoUri: string): Promise<Db> {
-  if (!client) {
-    client = new MongoClient(mongoUri, {
-      maxPoolSize: 1,
-      minPoolSize: 0,
-      serverSelectionTimeoutMS: 5000,
-    });
-  }
-  // Re-connect if connection was dropped (M0 idle timeout ~60s)
+function newClient(mongoUri: string): MongoClient {
+  return new MongoClient(mongoUri, {
+    maxPoolSize: 1,
+    minPoolSize: 0,
+    serverSelectionTimeoutMS: 5000,
+  });
+}
+
+export async function getDb(mongoUri: string, dbName: string): Promise<Db> {
+  client ??= newClient(mongoUri);
+  // Replace the client if the connection was dropped while the isolate idled.
   try {
     await client.db("admin").command({ ping: 1 });
   } catch {
-    client = null;
-    client = new MongoClient(mongoUri, {
-      maxPoolSize: 1,
-      minPoolSize: 0,
-      serverSelectionTimeoutMS: 5000,
-    });
+    await client.close().catch(() => undefined);
+    client = newClient(mongoUri);
   }
   await client.connect();
-  return client.db("breakfast-club");
+  return client.db(dbName);
 }

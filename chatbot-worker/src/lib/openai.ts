@@ -1,43 +1,31 @@
 import OpenAI from "openai";
-import type { Env } from "../types.js";
+import type { ChatChunk, Env, HistoryMessage } from "../types.js";
 
-export function buildSystemPrompt(identityContext: string, projectionName: string): string {
-  return `You are a professional profile assistant. You have access to a person's ${projectionName} profile information.
+export const OPENAI_MODEL = "gpt-4o-mini";
+/** Upper bound on generated tokens per reply, to bound cost per request. */
+export const MAX_COMPLETION_TOKENS = 512;
 
-SCOPE: Answer only questions about role fit, technical skills, project experience, work approach, and logistics like availability and location.
-
-OUT OF SCOPE — respond with "I'm not able to share that information":
-- Salary expectations or compensation
-- Personal relationships or personal life
-- Home address or private contact details
-- Political or religious views
-- Any information not present in the context below
-
-If the question is ambiguous, interpret it in the most professional context possible.
-
-Identity context:
-${identityContext}`;
-}
-
-export interface ChatMessage {
-  role: "user" | "assistant" | "system";
-  content: string;
-}
-
+/**
+ * `history` has already been validated by parseChatBody: at most 10 items,
+ * roles limited to user/assistant. The only system message is the one built
+ * here from server-side data.
+ */
 export async function createChatStream(
   systemPrompt: string,
-  history: ChatMessage[],
+  history: HistoryMessage[],
   message: string,
   env: Env
-): Promise<AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>> {
+): Promise<AsyncIterable<ChatChunk>> {
+  if (!env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is not configured");
   const openai = new OpenAI({ apiKey: env.OPENAI_API_KEY });
 
   return openai.chat.completions.create({
-    model: "gpt-4o-mini",
+    model: OPENAI_MODEL,
     stream: true,
+    max_completion_tokens: MAX_COMPLETION_TOKENS,
     messages: [
       { role: "system", content: systemPrompt },
-      ...history.slice(-10), // limit history to last 10 messages to control token usage
+      ...history,
       { role: "user", content: message },
     ],
   });

@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Professional Profile Chat</title>
   <style>
@@ -172,6 +173,7 @@
         type="text"
         id="message-input"
         placeholder="Ask about skills, experience, projects..."
+        maxlength="2000"
         autocomplete="off"
       />
       <button type="submit" id="send-btn">Send</button>
@@ -179,9 +181,43 @@
   </div>
 
   <script>
-    const token = new URLSearchParams(window.location.search).get("token") || "";
+    // Access token handling.
+    // The link carries the token in the URL fragment (#token=...). Fragments
+    // are not sent to the server and are not included in Referer headers. The
+    // fragment is removed from the address bar as soon as it has been read.
+    // The token is kept only in this variable: it is gone after a reload, and
+    // the visitor then needs the original link again. Session storage would
+    // survive reloads but would leave the token readable by any script on
+    // this origin for the life of the tab, so it is deliberately not used.
+    const token = (function readTokenFromFragment() {
+      const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+      const value = params.get("token") || "";
+      if (window.location.hash) {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+      return value;
+    })();
+
+    // Mirror the server's input caps (see src/lib/validate.ts) so that a long
+    // conversation is trimmed here instead of being rejected with a 400.
+    const MAX_CHARS = 2000;
+    const MAX_HISTORY_ITEMS = 10;
+    const MAX_HISTORY_TOTAL_CHARS = 8000;
     const history = [];
 
+    function historyForRequest() {
+      const items = history
+        .slice(-MAX_HISTORY_ITEMS)
+        .map(function (m) { return { role: m.role, content: m.content.slice(0, MAX_CHARS) }; });
+      let total = items.reduce(function (n, m) { return n + m.content.length; }, 0);
+      while (items.length > 0 && total > MAX_HISTORY_TOTAL_CHARS) {
+        total -= items.shift().content.length;
+      }
+      return items;
+    }
+
+    // All text, including model output, is inserted with textContent so it is
+    // never parsed as HTML.
     function appendMessage(role, content) {
       const messages = document.getElementById("messages");
       const div = document.createElement("div");
@@ -201,8 +237,8 @@
       btn.disabled = true;
       statusEl.textContent = "Thinking...";
 
+      const priorHistory = historyForRequest();
       appendMessage("user", message);
-      history.push({ role: "user", content: message });
 
       const assistantEl = appendMessage("assistant", "");
       assistantEl.classList.add("loading");
@@ -213,19 +249,15 @@
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "Authorization": token ? ("Bearer " + token) : "",
+            "Authorization": "Bearer " + token,
           },
-          body: JSON.stringify({
-            message: message,
-            history: history.slice(0, -1),
-          }),
+          body: JSON.stringify({ message: message, history: priorHistory }),
         });
 
         if (!response.ok) {
-          const err = await response.json().catch(() => ({ error: "Request failed" }));
+          const err = await response.json().catch(function () { return {}; });
           assistantEl.classList.remove("loading");
-          assistantEl.textContent = "Error: " + (err.error || response.statusText);
-          history.pop();
+          assistantEl.textContent = "Error: " + (err.error || ("Request failed (" + response.status + ")"));
           return;
         }
 
@@ -239,18 +271,17 @@
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          const chunk = decoder.decode(value, { stream: true });
-          fullResponse += chunk;
+          fullResponse += decoder.decode(value, { stream: true });
           assistantEl.textContent = fullResponse;
           const messagesEl = document.getElementById("messages");
           messagesEl.scrollTop = messagesEl.scrollHeight;
         }
 
+        history.push({ role: "user", content: message });
         history.push({ role: "assistant", content: fullResponse });
       } catch (error) {
         assistantEl.classList.remove("loading");
         assistantEl.textContent = "Error: " + error.message;
-        history.pop();
       } finally {
         input.disabled = false;
         btn.disabled = false;
@@ -263,17 +294,28 @@
       e.preventDefault();
       const input = document.getElementById("message-input");
       const message = input.value.trim();
-      if (!message) return;
+      if (!message || !token) return;
       input.value = "";
       sendMessage(message);
     });
 
     window.addEventListener("load", function() {
+      const input = document.getElementById("message-input");
+      if (!token) {
+        input.disabled = true;
+        document.getElementById("send-btn").disabled = true;
+        document.getElementById("status").textContent = "No access token";
+        appendMessage(
+          "assistant",
+          "This chat needs an access link. Open the link you were sent (it ends in #token=...). If you reloaded this page, open the original link again."
+        );
+        return;
+      }
       appendMessage(
         "assistant",
         "Hi! I'm a professional profile assistant. Ask me about skills, experience, projects, or work approach. What would you like to know?"
       );
-      document.getElementById("message-input").focus();
+      input.focus();
     });
   </script>
 </body>

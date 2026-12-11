@@ -1,0 +1,12 @@
+# Local secrets for `wrangler dev`. Copy to .dev.vars (which must stay untracked)
+# and replace every placeholder. Never commit real values.
+
+# Generate each token with: openssl rand -hex 32
+TOKEN_MAP={"REPLACE_WITH_RANDOM_TOKEN_1":"professional","REPLACE_WITH_RANDOM_TOKEN_2":"public"}
+OPENAI_API_KEY=REPLACE_WITH_OPENAI_API_KEY
+MONGODB_URI=mongodb+srv://USERNAME:PASSWORD@cluster.example.invalid/
+GITHUB_TOKEN=REPLACE_WITH_GITHUB_TOKEN
+GITHUB_OWNER=example-owner
+GITHUB_PRIVATE_REPO=example-private-repo
+# Optional:
+# AUDIT_HMAC_KEY=REPLACE_WITH_RANDOM_KEY
