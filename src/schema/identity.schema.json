@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://breakfast-club.dev/schemas/identity.schema.json",
+  "$id": "urn:breakfast-club:identity-schema",
   "title": "IdentitySchema",
   "description": "JSON Schema for Breakfast Club identity documents",
   "type": "object",
@@ -22,7 +22,7 @@
     },
     "persona": {
       "type": "object",
-      "description": "Personal identity — communication and working style",
+      "description": "Who the owner is: communication and working style",
       "required": ["_sensitivity", "name", "communication_style", "working_style"],
       "additionalProperties": true,
       "properties": {
@@ -100,10 +100,6 @@
               "details": { "type": "string" }
             }
           }
-        },
-        "trades_knowledge": {
-          "type": "array",
-          "items": { "type": "string" }
         }
       }
     },
@@ -163,17 +159,6 @@
         "technical_opinions": {
           "type": "array",
           "items": { "type": "string" }
-        }
-      }
-    },
-    "relationships": {
-      "type": "object",
-      "description": "Personal and professional relationships",
-      "additionalProperties": true,
-      "properties": {
-        "_sensitivity": {
-          "$ref": "#/$defs/sensitivityLevel",
-          "default": "private"
         }
       }
     }

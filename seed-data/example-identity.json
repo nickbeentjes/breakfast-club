@@ -1,35 +1,21 @@
 {
   "schema_version": "0.1.0",
   "identity_created": "2025-01-01T00:00:00+00:00",
-  "source": "manual",
+  "source": "fictional example shipped with the repository",
 
   "persona": {
-    "_sensitivity": "personal",
-    "name": "Alex",
-    "location": "Your City, Your Country",
+    "_sensitivity": "public",
+    "name": "Alex Example",
+    "location": "Exampleville",
     "communication_style": {
       "primary": "Direct and pragmatic",
-      "input_method": "Keyboard",
-      "preferences": [
-        "Working solutions over perfect architecture",
-        "Plain language over jargon",
-        "Show don't tell"
-      ],
-      "dislikes": [
-        "Vendor lock-in",
-        "Unnecessary process",
-        "Having to re-explain context across AI sessions"
-      ]
+      "preferences": ["Plain language over jargon", "Show, don't tell"],
+      "dislikes": ["Re-explaining context in every new AI session"]
     },
     "working_style": {
-      "approach": "Iterate fast, ship early, improve based on reality",
-      "tools": "VS Code, Claude Code, Node.js",
-      "methodology": "Whatever gets the thing done",
-      "strengths": [
-        "Connecting disparate systems",
-        "Cutting through complexity",
-        "Shipping things"
-      ]
+      "approach": "Iterate in small steps and test against reality",
+      "tools": "A text editor, a terminal, Node.js",
+      "strengths": ["Connecting systems", "Writing things down"]
     }
   },
 
@@ -38,17 +24,16 @@
     "primary_stack": {
       "languages": ["TypeScript", "Python"],
       "databases": ["PostgreSQL", "MongoDB"],
-      "infrastructure": ["Docker", "AWS"],
-      "ai_tools": ["Claude", "OpenAI API"]
+      "infrastructure": ["Docker"]
     },
     "domain_expertise": {
       "web_development": {
-        "depth": "expert",
-        "details": "Full-stack web development, REST APIs, modern frontend frameworks."
+        "depth": "advanced",
+        "details": "REST APIs and server-rendered web applications."
       },
       "systems_integration": {
-        "depth": "advanced",
-        "details": "Connecting services, API orchestration, data pipelines."
+        "depth": "intermediate",
+        "details": "Gluing services together with queues and webhooks."
       }
     }
   },
@@ -57,34 +42,34 @@
     "_sensitivity": "professional",
     "active": [
       {
-        "name": "Breakfast Club",
+        "name": "Widget Tracker",
+        "type": "side-project",
         "status": "active",
-        "description": "Self-sovereign AI identity MCP server — so all your Claude instances know who you are.",
-        "stack": ["TypeScript", "MongoDB", "MCP"]
+        "description": "Inventory tracker for an imaginary widget shop.",
+        "stack": ["TypeScript", "PostgreSQL"]
       },
       {
-        "name": "My Other Project",
+        "name": "Recipe Box",
+        "type": "side-project",
         "status": "in-progress",
-        "description": "Brief description of what it does and why.",
-        "stack": ["Node.js", "PostgreSQL"]
+        "description": "A searchable collection of made-up recipes.",
+        "stack": ["Python"]
       }
     ],
     "completed": [
       {
-        "name": "Something I Shipped",
-        "description": "What it was and what it achieved."
+        "name": "Hello World Generator",
+        "description": "Printed a greeting. Shipped on time."
       }
     ]
   },
 
   "values": {
     "_sensitivity": "personal",
-    "core": [
+    "professional": [
       "Build things that actually work",
-      "Respect people's time — yours and theirs",
-      "Own your tools and your data"
+      "Respect other people's time"
     ],
-    "work_ethic": "Ship it, improve it, repeat.",
-    "on_ai": "A tool that finally matches the speed of thought — use it accordingly."
+    "technical_opinions": ["Boring technology is usually the right choice"]
   }
 }

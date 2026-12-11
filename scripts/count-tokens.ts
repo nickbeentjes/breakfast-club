@@ -1,5 +1,10 @@
-import { readFileSync } from "fs";
-import { resolve } from "path";
+/**
+ * Rough size check for SKILL.md (or any file given as the first argument).
+ * Estimates tokens as whitespace-separated words x 1.3 and fails if the
+ * estimate is not below the budget. This is a heuristic, not a tokenizer.
+ */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 const BUDGET = 600;
 const MULTIPLIER = 1.3;

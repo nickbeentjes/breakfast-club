@@ -1,98 +1,119 @@
-import { readFileSync } from "fs";
-import { fileURLToPath } from "url";
-import { join, dirname } from "path";
-import { embedText, EMBEDDING_MODEL } from "../src/embed.js";
+/**
+ * Embed each section of an identity file and upsert it into MongoDB.
+ *
+ * Usage: npm run seed -- [path/to/identity.json] [--dry-run]
+ * The path may also be given as IDENTITY_FILE; the default is the bundled
+ * fictional example. --dry-run validates the file and prints what would be
+ * written without contacting MongoDB or OpenAI.
+ */
+import { embedText, EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "../src/embed.js";
 import { getDb, closeDb } from "../src/db.js";
-import type { IdentityDocument, IdentitySection, SensitivityLevel } from "../src/types.js";
+import { loadDotEnv } from "../src/env.js";
+import type {
+  IdentityDocument,
+  IdentitySchema,
+  IdentitySection,
+  SensitivityLevel,
+} from "../src/types.js";
+import { isMainModule, loadIdentityFile, resolveIdentityFile } from "./lib/identity-file.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+export const SECTIONS: IdentitySection[] = ["persona", "skills", "projects", "values"];
 
-const SECTIONS: IdentitySection[] = ["persona", "skills", "projects", "values"];
-
-function sectionToText(sectionName: IdentitySection, sectionData: Record<string, unknown>): string {
-  // Create a human-readable text representation that captures semantic meaning
-  // JSON.stringify with formatting preserves structure while being readable for embeddings
-  const { _sensitivity, ...content } = sectionData;
-  void _sensitivity; // excluded from text; it's metadata
-  return `Section: ${sectionName}\n${JSON.stringify(content, null, 2)}`;
+/** One section of the identity file, split into what will be stored. */
+export interface SeedEntry {
+  section: IdentitySection;
+  sensitivity: SensitivityLevel;
+  /** Section content without the `_sensitivity` label (stored on the document instead). */
+  content: Record<string, unknown>;
+  /** Text that is sent to the embedding model for this section. */
+  text: string;
 }
 
-async function main(): Promise<void> {
-  const dryRun = process.argv.includes("--dry-run");
+/** Turn a validated identity file into one entry per section. Pure. */
+export function planSeed(identity: IdentitySchema): SeedEntry[] {
+  return SECTIONS.map((section) => {
+    const { _sensitivity, ...content } = identity[section] as Record<string, unknown> & {
+      _sensitivity: SensitivityLevel;
+    };
+    return {
+      section,
+      sensitivity: _sensitivity,
+      content,
+      text: `Section: ${section}\n${JSON.stringify(content, null, 2)}`,
+    };
+  });
+}
 
-  const seedPath = join(__dirname, "../seed-data/nick-identity.json");
-  const identityData = JSON.parse(readFileSync(seedPath, "utf-8")) as Record<string, unknown>;
+export interface SeedOptions {
+  file: string;
+  dryRun: boolean;
+  log?: (line: string) => void;
+}
 
-  const schemaVersion = identityData["schema_version"] as string;
+/**
+ * Validate the identity file, then either describe (dry run) or perform the
+ * upserts. Returns the planned entries. Throws if the file is invalid.
+ */
+export async function runSeed({ file, dryRun, log = console.error }: SeedOptions): Promise<SeedEntry[]> {
+  const result = loadIdentityFile(file);
+  if (!result.valid) {
+    throw new Error(`${file} failed schema validation:\n  ${result.errors.join("\n  ")}`);
+  }
+  const identity = result.data;
+  const entries = planSeed(identity);
+
+  log(`Identity file: ${file}`);
 
   if (dryRun) {
-    console.error("DRY RUN — no MongoDB writes will occur");
-    console.error("");
+    log("DRY RUN: nothing is sent to MongoDB or OpenAI");
+    for (const entry of entries) {
+      log(`[dry run] would embed and upsert section "${entry.section}"`);
+      log(`  sensitivity: ${entry.sensitivity}`);
+      log(`  schema_version: ${identity.schema_version}`);
+      log(`  embedding: ${EMBEDDING_MODEL}, ${EMBEDDING_DIMENSIONS} dimensions, ${entry.text.length} chars of input`);
+      log(`  content keys: ${Object.keys(entry.content).join(", ")}`);
+    }
+    log(`DRY RUN complete: ${entries.length} sections would be upserted`);
+    return entries;
   }
 
-  for (const sectionName of SECTIONS) {
-    const rawSection = identityData[sectionName] as Record<string, unknown>;
-    if (!rawSection) {
-      console.error(`WARNING: Section "${sectionName}" not found in seed data — skipping`);
-      continue;
-    }
-
-    const sensitivity = rawSection["_sensitivity"] as SensitivityLevel;
-
-    // Strip _sensitivity from content before storing (it's a top-level field on the document)
-    const { _sensitivity, ...content } = rawSection;
-    void _sensitivity;
-
-    const text = sectionToText(sectionName, rawSection);
-
-    if (dryRun) {
-      console.error(`[DRY RUN] Would embed and upsert: ${sectionName}`);
-      console.error(`  sensitivity: ${sensitivity}`);
-      console.error(`  schema_version: ${schemaVersion}`);
-      console.error(`  doc_type: identity`);
-      console.error(`  embedding: <${EMBEDDING_MODEL} vector, 1536 dims>`);
-      console.error(`  content keys: ${Object.keys(content).join(", ")}`);
-      console.error(`  filter: { doc_type: "identity", section: "${sectionName}" }`);
-      console.error("");
-      continue;
-    }
-
-    console.error(`Embedding section: ${sectionName}...`);
-    const embedding = await embedText(text);
-
-    const doc: Omit<IdentityDocument, "_id"> = {
-      doc_type: "identity",
-      section: sectionName,
-      sensitivity,
-      schema_version: schemaVersion,
-      content,
-      embedding,
-      embedding_model: EMBEDDING_MODEL,
-      updated_at: new Date(),
-    };
-
+  try {
     const db = await getDb();
     const collection = db.collection<IdentityDocument>("identity");
-
-    await collection.updateOne(
-      { doc_type: "identity", section: sectionName },
-      { $set: doc },
-      { upsert: true }
-    );
-
-    console.error(`Embedded and upserted: ${sectionName}`);
-  }
-
-  if (!dryRun) {
+    for (const entry of entries) {
+      log(`Embedding section "${entry.section}"...`);
+      const embedding = await embedText(entry.text);
+      const doc: Omit<IdentityDocument, "_id"> = {
+        doc_type: "identity",
+        section: entry.section,
+        sensitivity: entry.sensitivity,
+        schema_version: identity.schema_version,
+        content: entry.content,
+        embedding,
+        embedding_model: EMBEDDING_MODEL,
+        updated_at: new Date(),
+      };
+      await collection.updateOne(
+        { doc_type: "identity", section: entry.section },
+        { $set: doc },
+        { upsert: true }
+      );
+      log(`Upserted section "${entry.section}"`);
+    }
+  } finally {
     await closeDb();
-    console.error("Done — 4 identity sections loaded into MongoDB");
-  } else {
-    console.error(`DRY RUN complete — ${SECTIONS.length} sections would be upserted`);
   }
+  log(`Done: ${entries.length} identity sections written to MongoDB`);
+  return entries;
 }
 
-main().catch((err: unknown) => {
-  console.error("Seed script failed:", err);
-  process.exit(1);
-});
+if (isMainModule(import.meta.url)) {
+  loadDotEnv();
+  const args = process.argv.slice(2);
+  runSeed({ file: resolveIdentityFile(args), dryRun: args.includes("--dry-run") }).catch(
+    (error: unknown) => {
+      console.error("Seed failed:", error instanceof Error ? error.message : error);
+      process.exitCode = 1;
+    }
+  );
+}

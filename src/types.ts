@@ -5,10 +5,11 @@ export type SensitivityLevel = "public" | "professional" | "personal" | "private
 export type IdentitySection = "persona" | "skills" | "projects" | "values";
 
 /**
- * MongoDB document shape for identity sections.
- * All identity sections are stored as individual documents in the "identity" collection.
- * The doc_type field is used as a pre-filter in $vectorSearch queries to distinguish
- * identity documents from future memory chunks (Phase 4).
+ * MongoDB document shape for one identity section.
+ *
+ * Each section of the identity file is stored as its own document in the
+ * "identity" collection. `doc_type` is used as a pre-filter in $vectorSearch so
+ * that other document types could share the collection without being returned.
  */
 export interface IdentityDocument {
   _id?: ObjectId;
@@ -19,13 +20,12 @@ export interface IdentityDocument {
   content: Record<string, unknown>;
   embedding: number[];
   embedding_model: string;
-  source_hash?: string;
-  git_tree_sha?: string;
   updated_at: Date;
 }
 
 /**
- * Full identity document schema — mirrors identity.schema.json
+ * Shape of an identity file. Mirrors src/schema/identity.schema.json, which is
+ * the authoritative definition (the scripts validate against the JSON Schema).
  */
 export interface IdentitySchema {
   schema_version: string;
@@ -35,7 +35,6 @@ export interface IdentitySchema {
   skills: SkillsSection;
   projects: ProjectsSection;
   values: ValuesSection;
-  relationships?: RelationshipsSection;
 }
 
 export interface PersonaSection {
@@ -70,7 +69,6 @@ export interface SkillsSection {
   _sensitivity: SensitivityLevel;
   primary_stack: Record<string, unknown>;
   domain_expertise: Record<string, DomainEntry>;
-  trades_knowledge?: string[];
   [key: string]: unknown;
 }
 
@@ -96,10 +94,5 @@ export interface ValuesSection {
   _sensitivity: SensitivityLevel;
   professional: string[];
   technical_opinions?: string[];
-  [key: string]: unknown;
-}
-
-export interface RelationshipsSection {
-  _sensitivity: SensitivityLevel;
   [key: string]: unknown;
 }

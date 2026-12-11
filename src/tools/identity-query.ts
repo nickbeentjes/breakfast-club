@@ -3,28 +3,28 @@ import { z } from "zod";
 import { getDb } from "../db.js";
 import { embedText } from "../embed.js";
 import { applyProjection } from "../projection/apply-projection.js";
-import { loadProjections, getProjection } from "../projection/load-projections.js";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import type { ProjectionDefinition } from "../projection/types.js";
+import { getBuiltInProjections, getProjection } from "../projection/load-projections.js";
+import type { IdentitySection, SensitivityLevel } from "../types.js";
 
 /**
- * identity_query — semantic search over the owner's identity documents.
+ * identity_query: semantic search over the owner's identity documents.
  *
- * Accepts a natural-language question, embeds it with OpenAI text-embedding-3-small,
- * then runs a $vectorSearch aggregation against the identity collection.
- * Pre-filters by doc_type=identity so future memory chunks (Phase 4) are excluded.
+ * Embeds the question with OpenAI text-embedding-3-small and runs a
+ * $vectorSearch aggregation against the identity collection (pre-filtered to
+ * doc_type "identity"). The projection is applied to the search results before
+ * anything is returned, so a result outside the projection is dropped rather
+ * than replaced: a restrictive projection can return fewer than `limit` items.
+ *
+ * The identity is stored as one document per section, so results are whole
+ * sections ranked by relevance, not individual facts.
  */
 
-let cachedProjections: Map<string, ProjectionDefinition> | null = null;
-
-function getProjections(): Map<string, ProjectionDefinition> {
-  if (!cachedProjections) {
-    const __dirname = dirname(fileURLToPath(import.meta.url));
-    const projectionsDir = join(__dirname, "../../projections");
-    cachedProjections = loadProjections(projectionsDir);
-  }
-  return cachedProjections;
+/** Shape of one $vectorSearch result after the $project stage below. */
+interface SearchHit {
+  section: IdentitySection;
+  sensitivity: SensitivityLevel;
+  content: Record<string, unknown>;
+  score: number;
 }
 
 export function registerIdentityQueryTool(server: McpServer): void {
@@ -32,7 +32,7 @@ export function registerIdentityQueryTool(server: McpServer): void {
     "identity_query",
     {
       description:
-        "Search the owner's identity using a natural-language question. Returns semantically relevant sections from persona, skills, projects, and values.",
+        "Semantic search over the owner's identity sections (persona, skills, projects, values) using a natural-language question, filtered by a projection. Returns whole sections ranked by relevance.",
       inputSchema: {
         question: z
           .string()
@@ -41,12 +41,14 @@ export function registerIdentityQueryTool(server: McpServer): void {
           .number()
           .optional()
           .default(5)
-          .describe("Number of results to return (1–10)"),
+          .describe("Number of results to return (clamped to 1-10)"),
         projection_name: z
           .string()
           .optional()
           .default("personal")
-          .describe("Projection to apply — defaults to personal (full owner access)"),
+          .describe(
+            "Projection to apply. Defaults to 'personal' (everything). An unknown name returns no identity data."
+          ),
       },
     },
     async ({ question, limit, projection_name }) => {
@@ -58,7 +60,7 @@ export function registerIdentityQueryTool(server: McpServer): void {
 
         const results = await db
           .collection("identity")
-          .aggregate([
+          .aggregate<SearchHit>([
             {
               $vectorSearch: {
                 index: "identity_vector_index",
@@ -81,20 +83,11 @@ export function registerIdentityQueryTool(server: McpServer): void {
           ])
           .toArray();
 
-        // Apply projection filtering — map results to IdentityDocument shape
-        const projections = getProjections();
-        const projection = getProjection(projections, projection_name);
-        const docsForProjection = results.map((r) => ({
-          doc_type: "identity" as const,
-          section: r["section"] as import("../types.js").IdentitySection,
-          sensitivity: r["sensitivity"] as import("../types.js").SensitivityLevel,
-          content: r["content"] as Record<string, unknown>,
-          score: r["score"], // preserve score for output
-        }));
-        const filtered = applyProjection(docsForProjection as any, projection);
+        const projection = getProjection(getBuiltInProjections(), projection_name);
+        const filtered = applyProjection(results, projection);
 
         console.error(
-          `identity_query: projection=${projection_name}, "${question.slice(0, 60)}" → ${filtered.length} results (${results.length} before projection)`
+          `identity_query: projection=${projection_name}, "${question.slice(0, 60)}" -> ${filtered.length} results (${results.length} before projection)`
         );
 
         if (filtered.length === 0) {
@@ -102,7 +95,7 @@ export function registerIdentityQueryTool(server: McpServer): void {
             content: [
               {
                 type: "text" as const,
-                text: "No identity data found matching your question.",
+                text: "No identity data available for this question and projection.",
               },
             ],
           };
@@ -113,17 +106,12 @@ export function registerIdentityQueryTool(server: McpServer): void {
           "",
         ];
 
-        for (const doc of filtered) {
-          const result = doc as typeof doc & { score?: unknown };
-          const score = typeof result["score"] === "number" ? result["score"] : 0;
-          const section = String(doc.section ?? "unknown");
-          const sensitivity = String(doc.sensitivity ?? "unknown");
-          const content = doc.content;
-
+        for (const hit of filtered) {
+          const score = typeof hit.score === "number" ? hit.score : 0;
           lines.push(
-            `### ${section} (relevance: ${score.toFixed(3)}, sensitivity: ${sensitivity})`
+            `### ${hit.section} (relevance: ${score.toFixed(3)}, sensitivity: ${hit.sensitivity})`
           );
-          lines.push(JSON.stringify(content, null, 2));
+          lines.push(JSON.stringify(hit.content, null, 2));
           lines.push("---");
           lines.push("");
         }

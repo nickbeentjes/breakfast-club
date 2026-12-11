@@ -1,7 +1,8 @@
 import OpenAI from "openai";
+import { stubEmbeddingsEnabled } from "./env.js";
 
-const EMBEDDING_MODEL = "text-embedding-3-small";
-const EMBEDDING_DIMENSIONS = 1536;
+export const EMBEDDING_MODEL = "text-embedding-3-small";
+export const EMBEDDING_DIMENSIONS = 1536;
 
 let openaiClient: OpenAI | null = null;
 
@@ -14,10 +15,17 @@ function getOpenAI(): OpenAI {
   return openaiClient;
 }
 
+/**
+ * Embed text with OpenAI, or return a zero vector when STUB_EMBEDDINGS is on.
+ *
+ * Stub vectors carry no meaning: they let the seed pipeline run without an
+ * OpenAI key, but vector search over them is useless (and a zero vector is not
+ * a valid cosine-similarity query), so stub mode is for plumbing checks only.
+ */
 export async function embedText(text: string): Promise<number[]> {
-  if (process.env.STUB_EMBEDDINGS === "1") {
-    console.error(`[STUB] Returning zero-vector for: ${text.slice(0, 40)}...`);
-    return new Array(EMBEDDING_DIMENSIONS).fill(0);
+  if (stubEmbeddingsEnabled()) {
+    console.error(`[STUB_EMBEDDINGS] returning a zero vector (${text.length} chars of input)`);
+    return new Array<number>(EMBEDDING_DIMENSIONS).fill(0);
   }
   const openai = getOpenAI();
   const response = await openai.embeddings.create({
@@ -26,5 +34,3 @@ export async function embedText(text: string): Promise<number[]> {
   });
   return response.data[0].embedding;
 }
-
-export { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS };

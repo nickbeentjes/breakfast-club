@@ -3,28 +3,14 @@ import { z } from "zod";
 import { getDb } from "../db.js";
 import type { IdentityDocument, ProjectsSection, ProjectEntry } from "../types.js";
 import { applyProjection } from "../projection/apply-projection.js";
-import { loadProjections, getProjection } from "../projection/load-projections.js";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import type { ProjectionDefinition } from "../projection/types.js";
-
-let cachedProjections: Map<string, ProjectionDefinition> | null = null;
-
-function getProjections(): Map<string, ProjectionDefinition> {
-  if (!cachedProjections) {
-    const __dirname = dirname(fileURLToPath(import.meta.url));
-    const projectionsDir = join(__dirname, "../../projections");
-    cachedProjections = loadProjections(projectionsDir);
-  }
-  return cachedProjections;
-}
+import { getBuiltInProjections, getProjection } from "../projection/load-projections.js";
 
 export function registerProjectsListTool(server: McpServer): void {
   server.registerTool(
     "projects_list",
     {
       description:
-        "Return active projects with name, status, and description. Optionally includes completed projects.",
+        "Return the owner's active projects (name, status, description, stack), filtered by a projection. Optionally includes completed projects.",
       inputSchema: {
         include_completed: z
           .boolean()
@@ -35,7 +21,9 @@ export function registerProjectsListTool(server: McpServer): void {
           .string()
           .optional()
           .default("personal")
-          .describe("Projection to apply — defaults to personal (full owner access)"),
+          .describe(
+            "Projection to apply. Defaults to 'personal' (everything). An unknown name returns no identity data."
+          ),
       },
     },
     async ({ include_completed, projection_name }) => {
@@ -45,9 +33,8 @@ export function registerProjectsListTool(server: McpServer): void {
           .collection<IdentityDocument>("identity")
           .findOne({ doc_type: "identity", section: "projects" });
 
-        // Apply projection filtering — wrap doc in array, filter, unwrap
-        const projections = getProjections();
-        const projection = getProjection(projections, projection_name);
+        // applyProjection works on arrays: wrap the single document, filter, unwrap.
+        const projection = getProjection(getBuiltInProjections(), projection_name);
         const filtered = applyProjection(doc ? [doc] : [], projection);
         const projectsDoc = filtered[0];
 
@@ -71,7 +58,7 @@ export function registerProjectsListTool(server: McpServer): void {
               Array.isArray(p.stack) && p.stack.length > 0
                 ? `\n  Stack: ${p.stack.join(", ")}`
                 : "";
-            lines.push(`- **${String(p.name)}** [${String(p.status)}] — ${String(p.description)}${stackStr}`);
+            lines.push(`- **${String(p.name)}** [${String(p.status)}]: ${String(p.description)}${stackStr}`);
           }
         } else {
           lines.push("No active projects found.");
@@ -83,7 +70,7 @@ export function registerProjectsListTool(server: McpServer): void {
             const p = project as Record<string, unknown>;
             const name = typeof p["name"] === "string" ? p["name"] : "Unknown";
             const description = typeof p["description"] === "string" ? p["description"] : "";
-            lines.push(`- **${name}** — ${description}`);
+            lines.push(`- **${name}**: ${description}`);
           }
         }
 

@@ -2,29 +2,106 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getDb } from "../db.js";
 import type { IdentityDocument, PersonaSection, SkillsSection, ProjectsSection } from "../types.js";
-import { applyProjection } from "../projection/apply-projection.js";
-import { loadProjections, getProjection } from "../projection/load-projections.js";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import type { ProjectionDefinition } from "../projection/types.js";
+import { applyProjection, type ProjectableDocument } from "../projection/apply-projection.js";
+import { getBuiltInProjections, getProjection } from "../projection/load-projections.js";
+
+export const DEFAULT_MAX_TOKENS = 1200;
+
+/** At most this many active projects are listed, whatever the budget. */
+export const MAX_CONTEXT_PROJECTS = 3;
 
 /**
- * Assembles a synthesized context string from identity documents within a token budget.
- * Token estimate: Math.ceil(words * 1.3) per RESEARCH.md pattern.
+ * Rough token estimate: whitespace-separated words x 1.3. This is a heuristic,
+ * not a tokenizer; treat max_tokens as approximate.
  */
-function estimateTokens(text: string): number {
-  return Math.ceil(text.split(/\s+/).length * 1.3);
+export function estimateTokens(text: string): number {
+  const words = text.split(/\s+/).filter((word) => word.length > 0).length;
+  return Math.ceil(words * 1.3);
 }
 
-let cachedProjections: Map<string, ProjectionDefinition> | null = null;
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
 
-function getProjections(): Map<string, ProjectionDefinition> {
-  if (!cachedProjections) {
-    const __dirname = dirname(fileURLToPath(import.meta.url));
-    const projectionsDir = join(__dirname, "../../projections");
-    cachedProjections = loadProjections(projectionsDir);
+/**
+ * Build the context text from already-projected documents. Pure.
+ *
+ * Persona and skills summaries are always included in full. Active projects are
+ * then appended while the estimated total stays within maxTokens, with two
+ * fixed rules: the first project is always included, and never more than
+ * MAX_CONTEXT_PROJECTS are listed. The values section is not part of the
+ * context. Fields removed by a projection are simply absent from the output.
+ */
+export function buildIdentityContext(docs: ProjectableDocument[], maxTokens: number): string {
+  const bySection = new Map(docs.map((doc) => [doc.section, doc.content]));
+
+  const persona = bySection.get("persona") as Partial<PersonaSection> | undefined;
+  const skills = bySection.get("skills") as Partial<SkillsSection> | undefined;
+  const projects = bySection.get("projects") as Partial<ProjectsSection> | undefined;
+
+  const lines: string[] = ["## Identity Context", ""];
+
+  if (persona) {
+    lines.push("### Persona");
+    if (persona.name) lines.push(`Name: ${String(persona.name)}`);
+    if (persona.communication_style?.primary) {
+      lines.push(`Style: ${String(persona.communication_style.primary)}`);
+    }
+    if (persona.working_style?.approach) {
+      lines.push(`Approach: ${String(persona.working_style.approach)}`);
+    }
+    if (persona.working_style?.tools) {
+      lines.push(`Tools: ${String(persona.working_style.tools)}`);
+    }
+    const strengths = stringList(persona.working_style?.strengths);
+    if (strengths.length > 0) {
+      lines.push(`Key strengths: ${strengths.join(", ")}`);
+    }
+    lines.push("");
   }
-  return cachedProjections;
+
+  if (skills) {
+    lines.push("### Skills");
+    const stack = skills.primary_stack;
+    if (stack) {
+      const stackParts = [
+        ...stringList(stack["languages"]),
+        ...stringList(stack["databases"]),
+        ...stringList(stack["infrastructure"]),
+      ];
+      if (stackParts.length > 0) {
+        lines.push(`Primary stack: ${stackParts.join(", ")}`);
+      }
+    }
+    if (skills.domain_expertise) {
+      const domainParts = Object.entries(skills.domain_expertise).map(
+        ([domain, info]) => `${domain} (${String(info?.depth ?? "unspecified")})`
+      );
+      if (domainParts.length > 0) {
+        lines.push(`Domain expertise: ${domainParts.join(", ")}`);
+      }
+    }
+    lines.push("");
+  }
+
+  if (projects) {
+    lines.push("### Active Projects");
+    const active = Array.isArray(projects.active) ? projects.active : [];
+    let used = estimateTokens(lines.join("\n"));
+    let added = 0;
+    for (const project of active) {
+      if (added >= MAX_CONTEXT_PROJECTS) break;
+      const line = `- ${String(project.name)} (${String(project.status)}): ${String(project.description)}`;
+      const cost = estimateTokens(line);
+      if (added > 0 && used + cost > maxTokens) break;
+      lines.push(line);
+      used += cost;
+      added++;
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n").trim();
 }
 
 export function registerIdentityContextTool(server: McpServer): void {
@@ -32,18 +109,23 @@ export function registerIdentityContextTool(server: McpServer): void {
     "identity_context",
     {
       description:
-        "Return synthesized identity context for system prompt injection. Covers persona, skills, and active projects within a configurable token budget.",
+        "Return a short text summary of the owner's persona, skills and up to 3 active projects, " +
+        "filtered by a projection. Intended to be read at the start of a conversation.",
       inputSchema: {
         max_tokens: z
           .number()
           .optional()
-          .default(1200)
-          .describe("Token budget ceiling for the returned context"),
+          .default(DEFAULT_MAX_TOKENS)
+          .describe(
+            "Approximate token budget (words x 1.3). Only limits how many projects are listed; persona and skills are not trimmed."
+          ),
         projection_name: z
           .string()
           .optional()
           .default("personal")
-          .describe("Projection to apply — defaults to personal (full owner access)"),
+          .describe(
+            "Projection to apply. Defaults to 'personal' (everything). An unknown name returns no identity data."
+          ),
       },
     },
     async ({ max_tokens, projection_name }) => {
@@ -54,94 +136,12 @@ export function registerIdentityContextTool(server: McpServer): void {
           .find({ doc_type: "identity" })
           .toArray();
 
-        // Apply projection filtering
-        const projections = getProjections();
-        const projection = getProjection(projections, projection_name);
+        const projection = getProjection(getBuiltInProjections(), projection_name);
         const filteredDocs = applyProjection(docs, projection);
+        const contextString = buildIdentityContext(filteredDocs, max_tokens);
 
-        // Index filtered docs by section for easy lookup
-        const bySection: Record<string, IdentityDocument> = {};
-        for (const doc of filteredDocs) {
-          bySection[doc.section] = doc;
-        }
-
-        const persona = bySection["persona"]?.content as PersonaSection | undefined;
-        const skills = bySection["skills"]?.content as SkillsSection | undefined;
-        const projects = bySection["projects"]?.content as ProjectsSection | undefined;
-
-        const lines: string[] = ["## Identity Context", ""];
-
-        // Persona section
-        if (persona) {
-          lines.push("### Persona");
-          if (persona.name) lines.push(`Name: ${String(persona.name)}`);
-          if (persona.communication_style?.primary) {
-            lines.push(`Style: ${String(persona.communication_style.primary)}`);
-          }
-          if (persona.working_style?.approach) {
-            lines.push(`Approach: ${String(persona.working_style.approach)}`);
-          }
-          if (persona.working_style?.tools) {
-            lines.push(`Tools: ${String(persona.working_style.tools)}`);
-          }
-          if (Array.isArray(persona.working_style?.strengths)) {
-            lines.push(`Key strengths: ${persona.working_style.strengths.join(", ")}`);
-          }
-          lines.push("");
-        }
-
-        // Skills section
-        if (skills) {
-          lines.push("### Skills");
-          const stack = skills.primary_stack as Record<string, unknown> | undefined;
-          if (stack) {
-            const stackParts: string[] = [];
-            if (Array.isArray(stack["languages"])) stackParts.push(...(stack["languages"] as string[]));
-            if (Array.isArray(stack["databases"])) stackParts.push(...(stack["databases"] as string[]));
-            if (Array.isArray(stack["infrastructure"])) stackParts.push(...(stack["infrastructure"] as string[]));
-            if (stackParts.length > 0) {
-              lines.push(`Primary stack: ${stackParts.join(", ")}`);
-            }
-          }
-          const expertise = skills.domain_expertise as Record<string, { depth: string; details?: string }> | undefined;
-          if (expertise) {
-            const domainParts = Object.entries(expertise).map(
-              ([domain, info]) => `${domain} (${info.depth})`
-            );
-            lines.push(`Domain expertise: ${domainParts.join(", ")}`);
-          }
-          lines.push("");
-        }
-
-        // Projects section — may be trimmed to fit token budget
-        if (projects) {
-          lines.push("### Active Projects");
-          const active = Array.isArray(projects.active) ? projects.active : [];
-
-          // Build full projects list first, then trim if over budget
-          const projectLines = active.map(
-            (p) => `- ${String(p.name)} (${String(p.status)}): ${String(p.description)}`
-          );
-
-          const contextSoFar = lines.join("\n");
-          const remaining = (max_tokens ?? 1200) - estimateTokens(contextSoFar);
-
-          // Add projects until we'd exceed the budget; always include at least 1
-          let added = 0;
-          for (const pl of projectLines) {
-            if (added > 0 && estimateTokens(pl) > remaining - estimateTokens(lines.join("\n"))) {
-              break;
-            }
-            lines.push(pl);
-            added++;
-            if (added >= 3) break; // hard cap at 3 for token budget safety
-          }
-          lines.push("");
-        }
-
-        const contextString = lines.join("\n").trim();
         console.error(
-          `identity_context: projection=${projection_name}, assembled ${estimateTokens(contextString)} estimated tokens`
+          `identity_context: projection=${projection_name}, ${filteredDocs.length} sections, ~${estimateTokens(contextString)} tokens`
         );
 
         return { content: [{ type: "text" as const, text: contextString }] };

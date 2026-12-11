@@ -1,20 +1,27 @@
 import type { IdentityDocument } from "../types.js";
 import type { ProjectionDefinition } from "./types.js";
 
+/** The fields a projection needs in order to filter a document. */
+export type ProjectableDocument = Pick<IdentityDocument, "section" | "sensitivity" | "content">;
+
 /**
- * Whitelist filter function — the core IP of Breakfast Club.
+ * Allowlist filter: the single place where audience filtering happens.
  *
- * Returns only IdentityDocuments that pass both section and sensitivity
- * allowlists in the given projection. Applies optional field-level allowlists
- * to content objects for fine-grained filtering.
+ * Keeps only documents whose section AND sensitivity are both allowed by the
+ * projection, then, where the projection has a field allowlist for a section,
+ * keeps only those top-level content keys.
  *
- * CRITICAL INVARIANT (PROJ-01): If projection is null or undefined, returns []
- * — NEVER the full document set. "Fail closed" is the safety contract.
+ * Fails closed: a missing projection (null/undefined, e.g. an unknown
+ * projection name) yields an empty array, never the unfiltered input.
+ *
+ * Generic over the document type so callers can pass search results that carry
+ * extra fields (such as a relevance score) and get them back unchanged.
+ * Input documents are not mutated.
  */
-export function applyProjection(
-  docs: IdentityDocument[],
+export function applyProjection<T extends ProjectableDocument>(
+  docs: T[],
   projection: ProjectionDefinition | null | undefined
-): IdentityDocument[] {
+): T[] {
   if (!projection) {
     return [];
   }

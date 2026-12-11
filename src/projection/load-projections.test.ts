@@ -1,6 +1,6 @@
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -12,8 +12,7 @@ const projectRoot = join(__filename, "..", "..", "..");
 const projectionsDir = join(projectRoot, "projections");
 
 // Temp directory for malformed file tests
-let tempDir: string;
-tempDir = mkdtempSync(join(tmpdir(), "bc-test-projections-"));
+const tempDir = mkdtempSync(join(tmpdir(), "bc-test-projections-"));
 
 after(() => {
   rmSync(tempDir, { recursive: true, force: true });
@@ -70,7 +69,7 @@ describe("loadProjections", () => {
     const projections = loadProjections(projectionsDir);
     const pub = projections.get("public");
     assert.ok(pub, "public projection should exist");
-    // Public should only have minimal sections — not values (personal), not projects
+    // Public should only have minimal sections: not values (personal), not projects
     assert.ok(pub.allowed_sections.includes("persona") || pub.allowed_sections.includes("skills"),
       "Public should include at least persona or skills");
     assert.ok(!pub.allowed_sections.includes("values"),
@@ -107,5 +106,38 @@ describe("getProjection", () => {
     const projections = loadProjections(projectionsDir);
     const missing = getProjection(projections, "nonexistent");
     assert.equal(missing, undefined, "Should return undefined for missing key");
+  });
+});
+
+describe("shipped projection files", () => {
+  const files = readdirSync(projectionsDir).filter((f) => f.endsWith(".json"));
+
+  it("every projections/*.json loads, and its name matches its file name", () => {
+    const projections = loadProjections(projectionsDir);
+    assert.equal(projections.size, files.length, "two files must not share a projection name");
+    for (const file of files) {
+      const raw = JSON.parse(readFileSync(join(projectionsDir, file), "utf8")) as { name: string };
+      assert.equal(`${raw.name}.json`, file);
+      assert.ok(projections.has(raw.name));
+    }
+  });
+
+  it("rejects a field_allowlist keyed by a section the projection does not allow", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bc-allowlist-test-"));
+    try {
+      writeFileSync(
+        join(dir, "typo.json"),
+        JSON.stringify({
+          name: "typo",
+          description: "misspelt section key",
+          allowed_sections: ["persona"],
+          allowed_sensitivity: ["public"],
+          field_allowlist: { personas: ["name"] },
+        })
+      );
+      assert.throws(() => loadProjections(dir), /personas[^]*not one of this projection/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

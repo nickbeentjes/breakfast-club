@@ -4,7 +4,7 @@ import { applyProjection } from "./apply-projection.js";
 import type { ProjectionDefinition } from "./types.js";
 import type { IdentityDocument } from "../types.js";
 
-// Minimal mock document factory — only section, sensitivity, content, doc_type needed for filter logic
+// Minimal mock document factory: only section, sensitivity, content, doc_type needed for filter logic
 function makeDoc(
   section: IdentityDocument["section"],
   sensitivity: IdentityDocument["sensitivity"],
@@ -40,7 +40,7 @@ const professionalWithFieldAllowlist: ProjectionDefinition = {
 };
 
 const sampleDocs: IdentityDocument[] = [
-  makeDoc("persona", "public", { name: "Nick", working_style: "async", location: "Sydney" }),
+  makeDoc("persona", "public", { name: "Alex Example", working_style: "async", location: "Exampleville" }),
   makeDoc("skills", "public", { primary_stack: "TypeScript", domain_expertise: "AI" }),
   makeDoc("skills", "professional", { primary_stack: "Node.js", consulting_rate: "private" }),
   makeDoc("projects", "professional", { active: ["breakfast-club"], secret: "internal" }),
@@ -49,7 +49,7 @@ const sampleDocs: IdentityDocument[] = [
 ];
 
 describe("applyProjection", () => {
-  it("Test 1: filters documents by allowed_sections — returns only docs whose section is in the allowlist", () => {
+  it("Test 1: filters documents by allowed_sections: returns only docs whose section is in the allowlist", () => {
     const result = applyProjection(sampleDocs, professionalProjection);
     const sections = result.map((d) => d.section);
     assert.ok(sections.every((s) => ["skills", "projects"].includes(s)),
@@ -58,7 +58,7 @@ describe("applyProjection", () => {
     assert.ok(!sections.includes("values"), "values section should be excluded");
   });
 
-  it("Test 2: filters by allowed_sensitivity — returns only docs whose sensitivity is in the allowlist", () => {
+  it("Test 2: filters by allowed_sensitivity: returns only docs whose sensitivity is in the allowlist", () => {
     const result = applyProjection(sampleDocs, professionalProjection);
     const sensitivities = result.map((d) => d.sensitivity);
     assert.ok(sensitivities.every((s) => ["public", "professional"].includes(s)),
@@ -67,7 +67,7 @@ describe("applyProjection", () => {
     assert.ok(!sensitivities.includes("private"), "private sensitivity should be excluded");
   });
 
-  it("Test 3: applies field_allowlist to content — when field_allowlist is specified, only those content keys are present", () => {
+  it("Test 3: applies field_allowlist to content: when field_allowlist is specified, only those content keys are present", () => {
     const result = applyProjection(sampleDocs, professionalWithFieldAllowlist);
     const personaDocs = result.filter((d) => d.section === "persona");
     assert.ok(personaDocs.length > 0, "Should have persona docs");
@@ -90,12 +90,12 @@ describe("applyProjection", () => {
     assert.ok("domain_expertise" in publicSkills.content, "Full content should be preserved");
   });
 
-  it("Test 5: returns empty array when projection is null — fail closed", () => {
+  it("Test 5: returns empty array when projection is null: fail closed", () => {
     const result = applyProjection(sampleDocs, null);
     assert.deepEqual(result, [], "Should return empty array when projection is null");
   });
 
-  it("Test 6: returns empty array when projection is undefined — fail closed", () => {
+  it("Test 6: returns empty array when projection is undefined: fail closed", () => {
     const result = applyProjection(sampleDocs, undefined);
     assert.deepEqual(result, [], "Should return empty array when projection is undefined");
   });
@@ -117,7 +117,7 @@ describe("applyProjection", () => {
   });
 
   it("Test 9: does not mutate input docs", () => {
-    const doc = makeDoc("persona", "public", { name: "Nick", location: "Sydney" });
+    const doc = makeDoc("persona", "public", { name: "Alex Example", location: "Exampleville" });
     const projection = professionalWithFieldAllowlist;
     const originalContent = { ...doc.content };
     applyProjection([doc], projection);

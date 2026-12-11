@@ -1,28 +1,29 @@
-import { readFileSync } from "fs";
-import { fileURLToPath } from "url";
-import { join, dirname } from "path";
-import Ajv from "ajv/dist/2020.js";
+/**
+ * Validate an identity file against src/schema/identity.schema.json.
+ *
+ * Usage: npm run validate-seed -- [path/to/identity.json]
+ * The path may also be given as IDENTITY_FILE; the default is the bundled
+ * fictional example.
+ */
+import { loadDotEnv } from "../src/env.js";
+import { resolveIdentityFile, loadIdentityFile } from "./lib/identity-file.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+loadDotEnv();
 
-const schemaPath = join(__dirname, "../src/schema/identity.schema.json");
-const seedPath = join(__dirname, "../seed-data/nick-identity.json");
+const file = resolveIdentityFile(process.argv.slice(2));
 
-const schema = JSON.parse(readFileSync(schemaPath, "utf-8"));
-const seedData = JSON.parse(readFileSync(seedPath, "utf-8"));
-
-const ajv = new Ajv({ strict: false });
-const validate = ajv.compile(schema);
-const valid = validate(seedData);
-
-if (valid) {
-  console.error("VALID: nick-identity.json passes schema validation");
-  process.exit(0);
-} else {
-  console.error("INVALID: nick-identity.json has schema validation errors:");
-  for (const error of validate.errors ?? []) {
-    console.error(`  ${error.instancePath || "/"}: ${error.message}`);
+try {
+  const result = loadIdentityFile(file);
+  if (result.valid) {
+    console.error(`VALID: ${file} passes schema validation`);
+  } else {
+    console.error(`INVALID: ${file} has schema validation errors:`);
+    for (const error of result.errors) {
+      console.error(`  ${error}`);
+    }
+    process.exitCode = 1;
   }
-  process.exit(1);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
 }
