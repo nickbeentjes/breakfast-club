@@ -1,92 +1,39 @@
 #!/usr/bin/env python3
 """
-remember-bot tuner — weekly auto-improvement script.
-Runs Sundays at 7am via launchd.
+remember-bot tuner: weekly script that acts on the observer's findings.
 
-Reads observations from last 7 days and acts:
-  - repeat_topic: ensure topic is in MEMORY.md
-  - project_thread: generate project_state_{name}.md if not exists and 5+ sessions
-  - prune: remove MEMORY.md entries older than 90 days not recently referenced
+Reads observations from the last 7 days and:
+  - repeat_topic: makes sure the topic is listed in MEMORY.md
+  - project_thread: generates project_state_<name>.md for threads of 5+ sessions
+  - prunes MEMORY.md entries older than 90 days
+  - promotes strong LRC candidates and refreshes LRC state summaries
 
-NEVER touches bot.py code — only memory files and config.
-Commits changes to git and sends Telegram summary.
+It only writes memory files, its own run log and rows in the database. The
+git commit/push of the memory directory and the Telegram summary are opt-in
+(see README.md).
 """
 
-import json
-import os
 import re
-import subprocess
 import sqlite3
-import urllib.request
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
+import subprocess
+from datetime import UTC, datetime, timedelta
 
-RB_BASE = "http://127.0.0.1:8766"
-DB_PATH = Path(__file__).parent / "remember.db"
-MEMORY_DIR = Path(os.environ.get("NICK_MEMORY_DIR") or Path.home() / ".nick" / "memory")
-MEMORY_FILE = MEMORY_DIR / "MEMORY.md"
-from local_secrets import get_secret
-BOT_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
-KEES_CHAT_ID = int(get_secret("TELEGRAM_CHAT_ID"))
-CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or str(Path.home() / ".local" / "bin" / "claude")
-NICK_WORK_DIR = os.environ.get("NICK_WORK_DIR") or str(Path.home() / ".nick")
-REMEMBER_BOT_DIR = Path(__file__).parent
-CHANGELOG_FILE = REMEMBER_BOT_DIR / "CHANGELOG.md"
+import client
+import config
+from claude_cli import run_claude
+
+LOG_HEADER = "# remember-bot tuner log"
 
 
 def get_db():
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(config.db_path()))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
-def rb_get(path: str) -> dict:
-    try:
-        req = urllib.request.Request(f"{RB_BASE}{path}")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
-    except Exception as e:
-        print(f"[rb_get] {path} failed: {e}")
-        return {}
-
-
-def rb_post(path: str, data: dict) -> dict:
-    try:
-        payload = json.dumps(data).encode()
-        req = urllib.request.Request(
-            f"{RB_BASE}{path}",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
-    except Exception as e:
-        print(f"[rb_post] {path} failed: {e}")
-        return {}
-
-
-def telegram_send(text: str):
-    try:
-        payload = json.dumps({
-            "chat_id": KEES_CHAT_ID,
-            "text": text
-        }).encode()
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        urllib.request.urlopen(req, timeout=10)
-        print(f"[tuner] Telegram sent: {text[:80]}")
-    except Exception as e:
-        print(f"[tuner] Telegram failed: {e}")
-
-
 def log_action(observation_type: str, detail: str, action_taken: str):
-    rb_post("/observations", {
+    client.post("/observations", {
         "observation_type": observation_type,
         "detail": detail,
         "severity": "action_taken",
@@ -94,28 +41,17 @@ def log_action(observation_type: str, detail: str, action_taken: str):
     })
 
 
-def run_claude_sync(prompt: str, timeout: int = 120) -> str:
-    try:
-        result = subprocess.run(
-            [CLAUDE_BIN, "--print", "--dangerously-skip-permissions", prompt],
-            capture_output=True, text=True, timeout=timeout, cwd=NICK_WORK_DIR
-        )
-        return result.stdout.strip()
-    except Exception as e:
-        print(f"[tuner] Claude call failed: {e}")
-        return ""
-
-
 def ensure_memory_entry(topic: str) -> bool:
     """Append topic to MEMORY.md if not already present. Returns True if added."""
-    MEMORY_DIR.mkdir(exist_ok=True)
-    existing = MEMORY_FILE.read_text() if MEMORY_FILE.exists() else ""
+    memory_file = config.memory_dir() / "MEMORY.md"
+    memory_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = memory_file.read_text() if memory_file.exists() else ""
     # Simple containment check (case-insensitive)
     if topic.lower() in existing.lower():
         return False
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     entry = f"\n- [{timestamp}] [auto-tuner] {topic}"
-    with open(MEMORY_FILE, "a") as f:
+    with open(memory_file, "a") as f:
         f.write(entry)
     print(f"[tuner] Added to MEMORY.md: {topic}")
     return True
@@ -146,7 +82,7 @@ def generate_project_state(topic: str, session_ids: list, conn) -> str:
     summaries_block = "\n\n".join(summaries) if summaries else "(no summaries available)"
     turns_block = "\n".join(turns_text[:20]) if turns_text else "(no turns available)"
 
-    prompt = f"""You are helping kees document a project. Based on the session data below, write a concise project state document.
+    prompt = f"""You are helping a developer document a project. Based on the session data below, write a concise project state document.
 
 Topic/Project: "{topic}"
 Sessions found: {len(session_ids)} (ids: {session_ids[:10]})
@@ -177,7 +113,7 @@ Write a project_state markdown document with these sections:
 
 Keep it factual and brief. Only include what's evident from the sessions above. Do not invent details."""
 
-    return run_claude_sync(prompt, timeout=120)
+    return run_claude(prompt, timeout=120)
 
 
 def process_repeat_topics(observations: list) -> list:
@@ -231,7 +167,7 @@ def process_project_threads(observations: list, conn) -> list:
             continue
 
         sanitized = re.sub(r"[^\w]", "_", phrase.lower()).strip("_")
-        project_file = MEMORY_DIR / f"project_state_{sanitized}.md"
+        project_file = config.memory_dir() / f"project_state_{sanitized}.md"
 
         if project_file.exists():
             print(f"[tuner] {project_file.name} already exists, skipping")
@@ -254,9 +190,10 @@ def process_project_threads(observations: list, conn) -> list:
             print(f"[tuner] Claude returned insufficient content for {phrase}, skipping")
             continue
 
+        project_file.parent.mkdir(parents=True, exist_ok=True)
         project_file.write_text(content)
         action_msg = f"Created {project_file.name}"
-        actions.append(f"Created /memory/{project_file.name} (topic '{phrase}', {len(session_ids)} sessions)")
+        actions.append(f"Created {project_file.name} (topic '{phrase}', {len(session_ids)} sessions)")
         log_action("project_thread", obs["detail"], action_msg)
 
     return actions
@@ -264,12 +201,13 @@ def process_project_threads(observations: list, conn) -> list:
 
 def prune_old_memory_entries() -> list:
     """Remove MEMORY.md entries older than 90 days that haven't been referenced recently."""
-    if not MEMORY_FILE.exists():
+    memory_file = config.memory_dir() / "MEMORY.md"
+    if not memory_file.exists():
         return []
 
     actions = []
     cutoff = datetime.now() - timedelta(days=90)
-    lines = MEMORY_FILE.read_text().splitlines()
+    lines = memory_file.read_text().splitlines()
     kept = []
     pruned = []
 
@@ -287,7 +225,7 @@ def prune_old_memory_entries() -> list:
         kept.append(line)
 
     if pruned:
-        MEMORY_FILE.write_text("\n".join(kept))
+        memory_file.write_text("\n".join(kept))
         action_msg = f"Pruned {len(pruned)} entries older than 90 days from MEMORY.md"
         actions.append(action_msg)
         log_action("prune", f"Removed {len(pruned)} old entries", action_msg)
@@ -296,43 +234,75 @@ def prune_old_memory_entries() -> list:
     return actions
 
 
-def git_commit(message: str):
-    """Commit all changed memory files to git."""
+def _git(args: list[str], cwd: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def git_commit(message: str) -> bool:
+    """Commit the memory directory, and optionally push. Both are opt-in.
+
+    REMEMBER_BOT_GIT_COMMIT=1 enables a local commit, made in the repository
+    that contains the memory directory and limited to that directory.
+    REMEMBER_BOT_GIT_PUSH=1 (legacy alias: REMEMBER_TUNER_PUSH=1) additionally
+    pushes, but only to the remote and
+    branch named by REMEMBER_BOT_GIT_REMOTE / REMEMBER_BOT_GIT_BRANCH; there
+    is no implicit `git push`. Returns True if a commit was created.
+    """
+    if not config.git_commit_enabled():
+        print("[tuner] Git commit disabled (set REMEMBER_BOT_GIT_COMMIT=1 to enable)")
+        return False
+
+    memory_dir = config.memory_dir()
+    if not memory_dir.is_dir():
+        print(f"[tuner] Memory directory {memory_dir} does not exist, nothing to commit")
+        return False
+    cwd = str(memory_dir)
+
     try:
-        subprocess.run(
-            ["git", "add", "CHANGELOG.md"],
-            cwd=str(REMEMBER_BOT_DIR), capture_output=True
-        )
-        subprocess.run(
-            ["git", "add", str(MEMORY_DIR)],
-            cwd=str(REMEMBER_BOT_DIR), capture_output=True
-        )
-        result = subprocess.run(
-            ["git", "commit", "-m", message],
-            cwd=str(REMEMBER_BOT_DIR), capture_output=True, text=True
-        )
-        if result.returncode == 0:
-            print(f"[tuner] Git commit: {message}")
-            # Push only when explicitly enabled (off by default)
-            if os.environ.get("REMEMBER_TUNER_PUSH") == "1":
-                subprocess.run(
-                    ["git", "push"],
-                    cwd=str(REMEMBER_BOT_DIR), capture_output=True
-                )
+        added = _git(["add", "--", "."], cwd)
+        if added.returncode != 0:
+            print(f"[tuner] Git add failed: {added.stderr.strip()}")
+            return False
+        committed = _git(["commit", "-m", message, "--", "."], cwd)
+        if committed.returncode != 0:
+            print(f"[tuner] Git commit failed: {(committed.stderr or committed.stdout).strip()}")
+            return False
+        print(f"[tuner] Git commit: {message}")
+
+        if not config.git_push_enabled():
+            return True
+        remote, branch = config.git_remote(), config.git_branch()
+        if not remote or not branch:
+            print(
+                "[tuner] Git push skipped: push is enabled but "
+                "REMEMBER_BOT_GIT_REMOTE and REMEMBER_BOT_GIT_BRANCH are not both set"
+            )
+            return True
+        pushed = _git(["push", remote, f"HEAD:refs/heads/{branch}"], cwd)
+        if pushed.returncode != 0:
+            print(f"[tuner] Git push failed: {pushed.stderr.strip()}")
         else:
-            print(f"[tuner] Git commit failed: {result.stderr}")
-    except Exception as e:
+            print(f"[tuner] Git push: {remote} {branch}")
+        return True
+    except OSError as e:
         print(f"[tuner] Git error: {e}")
+        return False
 
 
-def update_changelog(actions: list, observations_summary: list):
-    """Prepend a CHANGELOG.md entry for this tuner run."""
+def update_run_log(actions: list, observations_summary: list):
+    """Prepend an entry for this run to the tuner log.
+
+    The log can contain topics taken from stored conversations, so it lives at
+    REMEMBER_BOT_TUNER_LOG (default: tuner-log.md next to the database), which
+    is meant to stay out of version control.
+    """
+    log_file = config.tuner_log_path()
     today = datetime.now().strftime("%Y-%m-%d")
 
     obs_lines = "\n".join(f"- {o}" for o in observations_summary) if observations_summary else "- No significant observations"
     action_lines = "\n".join(f"- {a}" for a in actions) if actions else "- No changes made"
 
-    entry = f"""## {today} — tuner run
+    entry = f"""## {today} tuner run
 
 ### Observations
 {obs_lines}
@@ -343,31 +313,11 @@ def update_changelog(actions: list, observations_summary: list):
 ---
 
 """
-    existing = CHANGELOG_FILE.read_text() if CHANGELOG_FILE.exists() else "# remember-bot CHANGELOG\n\n"
-    # Find where to insert (after the header line)
-    if "# remember-bot CHANGELOG" in existing:
-        header_end = existing.index("\n\n") + 2
-        new_content = existing[:header_end] + entry + existing[header_end:]
-    else:
-        new_content = "# remember-bot CHANGELOG\n\n" + entry + existing
-
-    CHANGELOG_FILE.write_text(new_content)
-
-
-def rb_patch(path: str, data: dict) -> dict:
-    try:
-        payload = json.dumps(data).encode()
-        req = urllib.request.Request(
-            f"{RB_BASE}{path}",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="PATCH"
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
-    except Exception as e:
-        print(f"[rb_patch] {path} failed: {e}")
-        return {}
+    existing = log_file.read_text() if log_file.exists() else ""
+    if existing.startswith(LOG_HEADER):
+        existing = existing[len(LOG_HEADER):].lstrip("\n")
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(f"{LOG_HEADER}\n\n{entry}{existing}")
 
 
 def promote_lrc_candidates(conn) -> list:
@@ -398,7 +348,7 @@ Respond in this exact format (no extra text):
 TYPE: project
 DESCRIPTION: <your description here>"""
 
-        result = run_claude_sync(prompt, timeout=60)
+        result = run_claude(prompt, timeout=60)
         lrc_type = suggested_type
         description = None
 
@@ -412,7 +362,7 @@ DESCRIPTION: <your description here>"""
             if desc_m:
                 description = desc_m.group(1).strip()
 
-        resp = rb_post("/lrc", {
+        resp = client.post("/lrc", {
             "name": topic,
             "lrc_type": lrc_type,
             "description": description,
@@ -425,7 +375,7 @@ DESCRIPTION: <your description here>"""
                 "UPDATE lrc_candidates SET promoted=1 WHERE id=?", (row["id"],)
             )
             conn.commit()
-            action_msg = f"Promoted LRC candidate '{topic}' → {lrc_type} (id={resp.get('id')})"
+            action_msg = f"Promoted LRC candidate '{topic}' -> {lrc_type} (id={resp.get('id')})"
             actions.append(action_msg)
             log_action("lrc_promoted", f"Candidate '{topic}' promoted", action_msg)
             print(f"[tuner] {action_msg}")
@@ -436,15 +386,17 @@ DESCRIPTION: <your description here>"""
 def update_lrc_states(conn) -> list:
     """Update state summaries for project-type LRCs active this week."""
     actions = []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     seven_days_ago = now - timedelta(days=7)
-    seven_days_ago_iso = seven_days_ago.isoformat()
+    # Stored timestamps are naive UTC, so compare against a naive UTC string.
+    seven_days_ago_iso = seven_days_ago.replace(tzinfo=None).isoformat()
 
     lrc_rows = conn.execute(
         "SELECT * FROM lrc WHERE status='active' AND lrc_type='project'"
     ).fetchall()
 
-    for lrc in lrc_rows:
+    for lrc_row in lrc_rows:
+        lrc = dict(lrc_row)
         lrc_id = lrc["id"]
         lrc_name = lrc["name"]
 
@@ -465,9 +417,9 @@ def update_lrc_states(conn) -> list:
                    LIMIT 10""",
                 (f"%{lrc_name.lower()}%", seven_days_ago_iso)
             ).fetchall()
-            all_sids = set(r["session_id"] for r in session_rows) | set(r["session_id"] for r in keyword_rows)
+            all_sids = {r["session_id"] for r in session_rows} | {r["session_id"] for r in keyword_rows}
         else:
-            all_sids = set(r["session_id"] for r in session_rows)
+            all_sids = {r["session_id"] for r in session_rows}
 
         if len(all_sids) < 3:
             continue
@@ -476,7 +428,7 @@ def update_lrc_states(conn) -> list:
 
         # Pull recent turns from these sessions
         turns_text = []
-        for sid in list(all_sids)[:5]:
+        for sid in sorted(all_sids)[:5]:
             turns = conn.execute(
                 """SELECT role, content FROM turns WHERE session_id=?
                    ORDER BY id DESC LIMIT 10""",
@@ -502,9 +454,9 @@ Focus on: what was built/changed this week, what's currently working, what's sti
 Be specific and factual — only include what's evident from the turns above.
 Do not start with "I" or "The project". Just write the state directly."""
 
-        result = run_claude_sync(prompt, timeout=90)
+        result = run_claude(prompt, timeout=90)
         if result and len(result) > 30:
-            resp = rb_patch(f"/lrc/{lrc_id}", {"state": result})
+            resp = client.patch(f"/lrc/{lrc_id}", {"state": result})
             if resp.get("ok"):
                 action_msg = f"Updated state for LRC '{lrc_name}': {result[:120]}..."
                 actions.append(action_msg)
@@ -515,29 +467,23 @@ Do not start with "I" or "The project". Just write the state directly."""
 
 
 def main():
-    print(f"[tuner] Starting at {datetime.utcnow().isoformat()}")
+    print(f"[tuner] Starting at {datetime.now(UTC).isoformat()}")
 
-    # Check server
-    try:
-        req = urllib.request.Request(f"{RB_BASE}/health")
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            health = json.loads(resp.read())
-        if health.get("status") != "ok":
-            print("[tuner] Server not healthy, exiting")
-            return
-    except Exception as e:
-        print(f"[tuner] Server not reachable: {e}")
+    if not client.server_healthy():
+        print("[tuner] Server not reachable or not healthy, exiting")
         return
 
     # Get observations from last 7 days
-    data = rb_get("/observations?limit=200")
+    data = client.get("/observations?limit=200")
     all_observations = data.get("observations", [])
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     seven_days_ago = now - timedelta(days=7)
+    # created_at is written by SQLite as "YYYY-MM-DD HH:MM:SS" in UTC
+    cutoff = seven_days_ago.strftime("%Y-%m-%d %H:%M:%S")
     recent_obs = [
         o for o in all_observations
-        if o.get("created_at", "") > seven_days_ago.isoformat()[:19]
+        if o.get("created_at", "") > cutoff
     ]
     print(f"[tuner] {len(recent_obs)} observations in last 7 days")
 
@@ -594,25 +540,21 @@ def main():
 
     today = datetime.now().strftime("%Y-%m-%d")
 
-    # Update CHANGELOG
-    update_changelog(all_actions, observations_summary)
+    update_run_log(all_actions, observations_summary)
 
-    # Git commit if anything changed
+    # Opt-in: commit (and push) the memory directory if anything changed
     if all_actions:
-        topics_note = f"{len(all_actions)} memory update(s) on {today}"
-        git_commit(f"tuner: {topics_note}")
+        git_commit(f"tuner: {len(all_actions)} memory update(s) on {today}")
 
-    # Build Telegram message
-    obs_lines = "\n".join(f"• {o}" for o in observations_summary) if observations_summary else "• Nothing significant this week"
-    action_lines = "\n".join(f"• {a}" for a in all_actions) if all_actions else "• No changes made"
+    obs_lines = "\n".join(f"- {o}" for o in observations_summary) if observations_summary else "- Nothing significant this week"
+    action_lines = "\n".join(f"- {a}" for a in all_actions) if all_actions else "- No changes made"
 
-    msg = (
-        f"🧠 Remember-bot weekly tune — {today}\n\n"
+    client.telegram_send(
+        f"remember-bot weekly tune, {today}\n\n"
         f"Observations this week:\n{obs_lines}\n\n"
         f"Changes made:\n{action_lines}\n\n"
-        f"No changes made to bot code — only memory files updated."
+        "Only memory files and the database were updated."
     )
-    telegram_send(msg)
     print(f"[tuner] Done. Actions taken: {len(all_actions)}")
 
 

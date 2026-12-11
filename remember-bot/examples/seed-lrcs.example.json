@@ -1,0 +1,15 @@
+[
+  {
+    "name": "example-app",
+    "lrc_type": "project",
+    "description": "Placeholder project. Replace with your own long-running contexts.",
+    "priority": 8,
+    "keywords": ["example-app", "dashboard"]
+  },
+  {
+    "name": "flaky-deploys",
+    "lrc_type": "issue",
+    "description": "Placeholder recurring issue.",
+    "priority": 6
+  }
+]

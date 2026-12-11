@@ -1,113 +1,43 @@
 #!/usr/bin/env python3
 """
-remember-bot observer — daily analysis script.
-Runs at 6am via launchd. Read-only to codebase — only writes to observations table.
+remember-bot observer: daily analysis script.
 
-Detects:
-  - repeat_topic: phrases appearing in 3+ separate sessions in last 7 days
-  - context_gap: sessions where kees sent a file in first 3 turns (re-explain signal)
-  - project_thread: topics spanning 5+ sessions (candidate for project_state file)
-  - source_diversity: which AI sources have been using /context
+Reads the database directly and writes findings through the HTTP API
+(observations, LRC candidates, LRC-session links). Detects:
+  - repeat_topic: phrases appearing in 3+ separate sessions in the last 7 days
+  - context_gap: sessions where a file was referenced in the first 3 user turns
+  - project_thread: topics spanning 5+ sessions (candidate for a project_state file)
+  - source_diversity: which clients have been calling /context
+  - lrc_candidate: recurring topics that are not yet a long-running context
+It also archives LRCs whose end_date has passed and links sessions to LRCs by
+the keywords stored on each LRC.
 """
 
 import json
-import os
-import sqlite3
 import re
-import urllib.request
-from collections import Counter, defaultdict
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
+import sqlite3
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 
-RB_BASE = "http://127.0.0.1:8766"
-DB_PATH = Path(__file__).parent / "remember.db"
+import client
+import config
 
 
 def get_db():
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(config.db_path()))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
-def rb_get(path: str) -> dict:
-    try:
-        req = urllib.request.Request(f"{RB_BASE}{path}", headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return json.loads(resp.read())
-    except Exception as e:
-        print(f"[rb_get] {path} failed: {e}")
-        return {}
+def naive_utc_iso(dt: datetime) -> str:
+    """Timestamps are stored as naive UTC ISO strings; format dt the same way."""
+    return dt.astimezone(UTC).replace(tzinfo=None).isoformat()
 
 
-def rb_post(path: str, data: dict):
-    try:
-        payload = json.dumps(data).encode()
-        req = urllib.request.Request(
-            f"{RB_BASE}{path}",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        urllib.request.urlopen(req, timeout=5)
-    except Exception as e:
-        print(f"[rb_post] {path} failed: {e}")
-
-
-def rb_patch(path: str, data: dict):
-    try:
-        payload = json.dumps(data).encode()
-        req = urllib.request.Request(
-            f"{RB_BASE}{path}",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="PATCH"
-        )
-        urllib.request.urlopen(req, timeout=5)
-    except Exception as e:
-        print(f"[rb_patch] {path} failed: {e}")
-
-
-TELEGRAM_TOKEN = None
-TELEGRAM_CHAT_ID = None
-
-def _load_telegram_creds():
-    """Load Telegram credentials from bot.py config."""
-    global TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
-    try:
-        import importlib.util, sys
-        spec = importlib.util.spec_from_file_location("bot_cfg", Path(__file__).parent.parent.parent / "bot.py")
-        # Environment first, then the shared secrets file (see local_secrets.py)
-        from local_secrets import get_secret
-        TELEGRAM_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
-        TELEGRAM_CHAT_ID = int(get_secret("TELEGRAM_CHAT_ID"))
-    except Exception:
-        pass
-
-_load_telegram_creds()
-
-
-def telegram_send(text: str):
-    """Send a Telegram message to kees."""
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print(f"[telegram] (no creds) {text[:80]}")
-        return
-    try:
-        payload = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text}).encode()
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        urllib.request.urlopen(req, timeout=10)
-    except Exception as e:
-        print(f"[telegram_send] failed: {e}")
-
-
-def log_observation(observation_type: str, detail: str, severity: str = "info", action_taken: str = None):
+def log_observation(observation_type: str, detail: str, severity: str = "info", action_taken: str | None = None):
     """Post an observation to the DB via the API."""
-    rb_post("/observations", {
+    client.post("/observations", {
         "observation_type": observation_type,
         "detail": detail,
         "severity": severity,
@@ -122,14 +52,14 @@ def extract_ngrams(text: str, n: int = 3) -> list:
     words = [w for w in text.split() if len(w) > 3]
     if len(words) < n:
         return words
-    return [" ".join(words[i:i+n]) for i in range(len(words) - n + 1)]
+    return [" ".join(words[i:i + n]) for i in range(len(words) - n + 1)]
 
 
 def detect_repeat_topics(conn, since: datetime):
     """Find phrases/topics appearing in 3+ separate sessions in last 7 days."""
     print("[observer] Detecting repeat topics...")
 
-    since_iso = since.isoformat()
+    since_iso = naive_utc_iso(since)
     rows = conn.execute(
         """SELECT t.content, t.session_id
            FROM turns t
@@ -162,10 +92,10 @@ def detect_repeat_topics(conn, since: datetime):
 
 
 def detect_context_gaps(conn, since: datetime):
-    """Detect sessions where kees sent a file in first 3 turns — re-explain signal."""
+    """Detect sessions that reference a file in the first 3 user turns (re-explain signal)."""
     print("[observer] Detecting context gaps...")
 
-    since_iso = since.isoformat()
+    since_iso = naive_utc_iso(since)
     session_rows = conn.execute(
         "SELECT id FROM sessions WHERE started_at > ?",
         (since_iso,)
@@ -200,7 +130,7 @@ def detect_project_threads(conn, since_long: datetime):
     """Find topics spanning 5+ sessions — candidate for dedicated project_state file."""
     print("[observer] Detecting project threads...")
 
-    since_iso = since_long.isoformat()
+    since_iso = naive_utc_iso(since_long)
     rows = conn.execute(
         """SELECT t.content, t.session_id
            FROM turns t
@@ -226,7 +156,7 @@ def detect_project_threads(conn, since_long: datetime):
     for phrase, session_ids in top:
         # Check if a project_state file already exists for this
         sanitized = re.sub(r"[^\w]", "_", phrase.lower())
-        project_file = Path(os.environ.get("NICK_MEMORY_DIR") or Path.home() / ".nick" / "memory") / f"project_state_{sanitized}.md"
+        project_file = config.memory_dir() / f"project_state_{sanitized}.md"
         already_exists = project_file.exists()
 
         detail = (
@@ -240,7 +170,7 @@ def detect_lrc_candidates(conn, since: datetime):
     """Detect topics in 3+ sessions in last 14 days — flag as LRC candidates."""
     print("[observer] Detecting LRC candidates...")
 
-    since_iso = since.isoformat()
+    since_iso = naive_utc_iso(since)
     rows = conn.execute(
         """SELECT t.content, t.session_id
            FROM turns t
@@ -251,8 +181,6 @@ def detect_lrc_candidates(conn, since: datetime):
     ).fetchall()
 
     phrase_sessions: dict = defaultdict(set)
-    phrase_first_seen: dict = {}
-    phrase_last_seen: dict = {}
 
     for row in rows:
         ngrams = extract_ngrams(row["content"], n=3)
@@ -344,46 +272,61 @@ def detect_lrc_candidates(conn, since: datetime):
             )
 
 
-def detect_nickhq_membership(conn, since: datetime):
-    """Auto-link sessions mentioning NickHQ keywords to the NickHQ LRC."""
-    print("[observer] Detecting NickHQ membership...")
+def load_lrc_keywords(conn) -> list[tuple[int, str, re.Pattern]]:
+    """Return (lrc_id, name, compiled pattern) for active LRCs that have keywords."""
+    result = []
+    rows = conn.execute(
+        "SELECT id, name, keywords FROM lrc WHERE status='active' AND keywords IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            keywords = json.loads(row["keywords"])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(keywords, list):
+            continue
+        words = [re.escape(k.strip()) for k in keywords if isinstance(k, str) and k.strip()]
+        if words:
+            pattern = re.compile(r"\b(" + "|".join(words) + r")\b", re.IGNORECASE)
+            result.append((row["id"], row["name"], pattern))
+    return result
 
-    # Get NickHQ LRC id
-    lrc_row = conn.execute("SELECT id FROM lrc WHERE name='NickHQ'").fetchone()
-    if not lrc_row:
-        print("[observer] NickHQ LRC not found, skipping")
+
+def detect_lrc_membership(conn, since: datetime):
+    """Link recent sessions to LRCs whose keywords appear in the first 10 user turns.
+
+    Keywords are data: they are stored per LRC (`keywords` column, set through
+    POST/PATCH /lrc or the seed file). LRCs without keywords are never auto-linked.
+    """
+    print("[observer] Detecting LRC membership...")
+
+    lrc_patterns = load_lrc_keywords(conn)
+    if not lrc_patterns:
+        print("[observer] No LRC has keywords, skipping")
         return
 
-    nickhq_lrc_id = lrc_row["id"]
-    since_iso = since.isoformat()
-    nickhq_keywords = re.compile(
-        r"\b(plugin|module|HQ|NickHQ|iOS|FastAPI|dashboard)\b", re.IGNORECASE
-    )
-
     session_rows = conn.execute(
-        "SELECT id FROM sessions WHERE started_at > ?", (since_iso,)
+        "SELECT id FROM sessions WHERE started_at > ?", (naive_utc_iso(since),)
     ).fetchall()
 
-    linked = 0
-    for srow in session_rows:
-        sid = srow["id"]
-        turns = conn.execute(
-            "SELECT content FROM turns WHERE session_id=? AND role='user' ORDER BY id ASC LIMIT 10",
-            (sid,)
-        ).fetchall()
-        for turn in turns:
-            if nickhq_keywords.search(turn["content"]):
-                conn.execute(
+    for lrc_id, lrc_name, pattern in lrc_patterns:
+        linked = 0
+        for srow in session_rows:
+            sid = srow["id"]
+            turns = conn.execute(
+                "SELECT content FROM turns WHERE session_id=? AND role='user' ORDER BY id ASC LIMIT 10",
+                (sid,)
+            ).fetchall()
+            if any(pattern.search(turn["content"]) for turn in turns):
+                cur = conn.execute(
                     """INSERT OR IGNORE INTO lrc_sessions (lrc_id, session_id, relevance_note)
-                       VALUES (?, ?, 'auto-detected: NickHQ keywords')""",
-                    (nickhq_lrc_id, sid)
+                       VALUES (?, ?, 'auto-detected: keywords')""",
+                    (lrc_id, sid)
                 )
-                conn.commit()
-                linked += 1
-                break
-
-    if linked:
-        print(f"[observer] Linked {linked} sessions to NickHQ LRC")
+                linked += cur.rowcount
+        conn.commit()
+        if linked:
+            print(f"[observer] Linked {linked} sessions to LRC '{lrc_name}'")
 
 
 def detect_source_diversity(conn):
@@ -422,9 +365,9 @@ def detect_source_diversity(conn):
 
 def check_lrc_expirations():
     """Archive LRCs whose end_date has passed."""
-    data = rb_get("/lrc")
+    data = client.get("/lrc")
     lrcs = data.get("lrcs", [])
-    now_date = datetime.now(timezone.utc).date()
+    now_date = datetime.now(UTC).date()
 
     for lrc in lrcs:
         if lrc.get("status") != "active":
@@ -434,49 +377,39 @@ def check_lrc_expirations():
             continue
         try:
             end_date = datetime.fromisoformat(end_date_str).date()
-        except Exception:
+        except ValueError:
             continue
 
         if end_date < now_date:
-            rb_patch(f"/lrc/{lrc['id']}", {"status": "archived"})
+            client.patch(f"/lrc/{lrc['id']}", {"status": "archived"})
 
-            rb_post("/observations", {
-                "ts": datetime.utcnow().isoformat(),
-                "observation_type": "lrc_expired",
-                "detail": f"LRC '{lrc['name']}' passed end_date {end_date_str} — archived",
-                "severity": "info",
-                "action_taken": "status set to archived"
-            })
+            log_observation(
+                "lrc_expired",
+                f"LRC '{lrc['name']}' passed end_date {end_date_str}, archived",
+                action_taken="status set to archived",
+            )
 
-            telegram_send(
+            client.telegram_send(
                 f"LRC archived: '{lrc['name']}'\n"
                 f"End date {end_date_str} has passed.\n"
-                f"It's no longer injected into context but all notes are saved.\n"
-                f"If it's not actually done, use /lrc until {lrc['name']} <new-date> to extend."
+                "It is no longer injected into context but all notes are saved.\n"
+                "To extend it, PATCH /lrc/<id> with status=active and a new end_date."
             )
             print(f"[lrc_expire] Archived '{lrc['name']}' (end_date {end_date_str})")
 
 
 def main():
-    print(f"[observer] Starting at {datetime.utcnow().isoformat()}")
+    print(f"[observer] Starting at {datetime.now(UTC).isoformat()}")
 
-    # Check if server is up
-    try:
-        req = urllib.request.Request(f"{RB_BASE}/health")
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            health = json.loads(resp.read())
-        if health.get("status") != "ok":
-            print("[observer] Server not healthy, exiting")
-            return
-    except Exception as e:
-        print(f"[observer] Server not reachable: {e}")
+    if not client.server_healthy():
+        print("[observer] Server not reachable or not healthy, exiting")
         return
 
     check_lrc_expirations()
 
     conn = get_db()
     try:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         seven_days_ago = now - timedelta(days=7)
         fourteen_days_ago = now - timedelta(days=14)
         thirty_days_ago = now - timedelta(days=30)
@@ -486,7 +419,7 @@ def main():
         detect_project_threads(conn, since_long=thirty_days_ago)
         detect_source_diversity(conn)
         detect_lrc_candidates(conn, since=fourteen_days_ago)
-        detect_nickhq_membership(conn, since=seven_days_ago)
+        detect_lrc_membership(conn, since=seven_days_ago)
     finally:
         conn.close()
 

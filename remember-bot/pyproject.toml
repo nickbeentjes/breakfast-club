@@ -1,0 +1,16 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# E501: several long SQL strings and prompts predate the linter and are left as is.
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["claude_cli", "client", "config", "observer", "server", "session_agent", "tuner"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

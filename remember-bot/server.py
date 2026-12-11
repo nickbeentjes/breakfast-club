@@ -1,27 +1,42 @@
 #!/usr/bin/env python3
 """
-remember-bot server — conversation memory, audit, and crash-recovery for NickBot.
-Universal context layer for the breakfast-club: any AI can plug in via /context.
-Runs on http://127.0.0.1:8766
+remember-bot server: conversation memory, audit trail and crash log in SQLite,
+served over a small FastAPI app. Any client can call GET /context to load the
+stored profile, memory, recent session summaries and long-running contexts.
+
+Binds to 127.0.0.1:8766 by default. There is no authentication unless
+REMEMBER_BOT_API_TOKEN is set (see README.md, "Security").
 """
 
-import sqlite3
+import hmac
 import json
-import os
-from datetime import datetime
-from pathlib import Path
-from typing import Optional
+import sqlite3
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, Query, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-DB_PATH = Path(__file__).parent / "remember.db"
-MEMORY_DIR = Path(os.environ.get("NICK_MEMORY_DIR") or Path.home() / ".nick" / "memory")
+import config
+
+# Paths that stay reachable without a token when auth is enabled.
+PUBLIC_PATHS = frozenset({"/health"})
+
+MAX_TEXT = 200_000  # upper bound for free-text request fields, in characters
+MAX_LIMIT = 500  # upper bound for `limit` query parameters
+
+
+def utcnow_iso() -> str:
+    """Current UTC time as a naive ISO string (the format stored in the DB)."""
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
+
 
 # ── DB init ────────────────────────────────────────────────────────────────────
 
 def get_db():
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(config.db_path()))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
@@ -150,44 +165,88 @@ CREATE TABLE IF NOT EXISTS lrc_ideas (
         conn.execute("ALTER TABLE turns ADD COLUMN source TEXT")
         conn.commit()
 
-    # Additive migration: add end_date and end_condition to lrc
-    migrate_lrc_lifespan(conn)
+    # Additive migration: add end_date, end_condition and keywords to lrc
+    migrate_lrc_columns(conn)
 
     conn.close()
 
 
-def migrate_lrc_lifespan(conn):
-    """Add end_date and end_condition columns if not present."""
+def migrate_lrc_columns(conn):
+    """Add end_date, end_condition and keywords columns if not present."""
     cols = [row[1] for row in conn.execute("PRAGMA table_info(lrc)").fetchall()]
-    if "end_date" not in cols:
-        conn.execute("ALTER TABLE lrc ADD COLUMN end_date TEXT")
-    if "end_condition" not in cols:
-        conn.execute("ALTER TABLE lrc ADD COLUMN end_condition TEXT")
+    for col in ("end_date", "end_condition", "keywords"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE lrc ADD COLUMN {col} TEXT")  # fixed names, not input
     conn.commit()
 
 
+def load_seed_rows(path) -> list[dict]:
+    """Read and validate the optional seed file: a JSON list of LRC objects."""
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        print(f"[server] Could not read seed file {path}: {e}")
+        return []
+    if not isinstance(raw, list):
+        print(f"[server] Seed file {path} must contain a JSON list")
+        return []
+    rows = []
+    for item in raw:
+        try:
+            rows.append(LRCIn.model_validate(item).model_dump())
+        except ValueError as e:
+            print(f"[server] Skipping invalid seed row: {e}")
+    return rows
+
+
 def seed_lrcs():
+    """Insert LRC rows from REMEMBER_BOT_SEED_FILE when the lrc table is empty.
+
+    No rows are seeded unless the variable is set.
+    """
+    path = config.seed_file()
+    if path is None:
+        return
     conn = get_db()
-    count = conn.execute("SELECT COUNT(*) FROM lrc").fetchone()[0]
-    if count == 0:
-        now = datetime.utcnow().isoformat()
+    try:
+        if conn.execute("SELECT COUNT(*) FROM lrc").fetchone()[0] > 0:
+            return
+        now = utcnow_iso()
         conn.executemany(
-            "INSERT INTO lrc (name, lrc_type, description, priority, confirmed_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            """INSERT OR IGNORE INTO lrc
+               (name, lrc_type, description, state, priority, confirmed_by, keywords, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
-                ("NickHQ", "project", "Core iOS dashboard app + FastAPI backend. Everything kees builds is either part of NickHQ or feeds into it. Plugins: TimeTracker, Marketplace, Scrap Trading.", 10, "user", now, now),
-                ("voice_latency", "issue", "Twilio voice call latency issue. Attempts made: Google TTS (8-20s latency, too slow), Deepgram STT integration (pending), ElevenLabs upgrade (pending). Core bottleneck is Twilio+Google TTS pipeline.", 8, "deduction", now, now),
-            ]
+                (r["name"], r["lrc_type"], r["description"], r["state"], r["priority"],
+                 r["confirmed_by"], encode_keywords(r["keywords"]), now, now)
+                for r in load_seed_rows(path)
+            ],
         )
         conn.commit()
-    conn.close()
+    finally:
+        conn.close()
 
 
-init_db()
-seed_lrcs()
+def encode_keywords(keywords: list[str] | None) -> str | None:
+    if keywords is None:
+        return None
+    return json.dumps([k.strip() for k in keywords if k.strip()])
+
+
+def lrc_row_to_dict(row) -> dict:
+    """Decode the JSON columns of an lrc row."""
+    d = dict(row)
+    for col in ("known_fixes", "keywords"):
+        try:
+            d[col] = json.loads(d[col]) if d.get(col) else []
+        except (json.JSONDecodeError, TypeError):
+            d[col] = []
+    return d
+
 
 # ── Session helpers ────────────────────────────────────────────────────────────
 
-def get_active_session_id(conn) -> Optional[int]:
+def get_active_session_id(conn) -> int | None:
     row = conn.execute(
         "SELECT id FROM sessions WHERE status='active' ORDER BY id DESC LIMIT 1"
     ).fetchone()
@@ -195,7 +254,7 @@ def get_active_session_id(conn) -> Optional[int]:
 
 
 def create_session(conn) -> int:
-    now = datetime.utcnow().isoformat()
+    now = utcnow_iso()
     cur = conn.execute(
         "INSERT INTO sessions (started_at, status) VALUES (?, 'active')",
         (now,)
@@ -232,91 +291,136 @@ def add_tag_to_session(conn, session_id: int, tag: str):
 
 # ── FastAPI app ────────────────────────────────────────────────────────────────
 
-app = FastAPI(title="remember-bot", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    seed_lrcs()
+    yield
+
+
+app = FastAPI(title="remember-bot", version="1.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def bearer_auth(request: Request, call_next):
+    """Optional shared-secret check.
+
+    When REMEMBER_BOT_API_TOKEN is set, every path except /health (including
+    /docs and /openapi.json) requires `Authorization: Bearer <token>`. When it
+    is not set there is no authentication at all.
+    """
+    token = config.api_token()
+    if token and request.url.path not in PUBLIC_PATHS:
+        supplied = request.headers.get("Authorization", "")
+        expected = f"Bearer {token}"
+        if not hmac.compare_digest(supplied.encode(), expected.encode()):
+            return JSONResponse(
+                {"detail": "Missing or invalid bearer token"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
+
+def require_session(conn, session_id: int):
+    if not conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="Session not found")
+
+
+LimitQuery = Annotated[int, Query(ge=1, le=MAX_LIMIT)]
 
 
 # ── Models ─────────────────────────────────────────────────────────────────────
 
 class TurnIn(BaseModel):
-    role: str
-    content: str
-    session_id: Optional[int] = None
-    claude_session_id: Optional[str] = None
-    source: Optional[str] = None
+    role: str = Field(min_length=1, max_length=32)
+    content: str = Field(max_length=MAX_TEXT)
+    session_id: int | None = None
+    claude_session_id: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=200)
 
 
 class SessionCloseIn(BaseModel):
-    reason: str
-    error_details: Optional[str] = None
+    reason: str = Field(max_length=200)
+    error_details: str | None = Field(default=None, max_length=MAX_TEXT)
 
 
 class SessionNewIn(BaseModel):
-    claude_session_id: Optional[str] = None
+    claude_session_id: str | None = Field(default=None, max_length=200)
 
 
 class ActiveClaudeIdIn(BaseModel):
-    claude_session_id: str
+    claude_session_id: str = Field(max_length=200)
 
 
 class SummaryIn(BaseModel):
-    title: Optional[str] = None
-    summary: Optional[str] = None
-    tags: Optional[list] = None
-    end_reason: Optional[str] = None
+    title: str | None = Field(default=None, max_length=500)
+    summary: str | None = Field(default=None, max_length=MAX_TEXT)
+    tags: list[str] | None = Field(default=None, max_length=50)
+    end_reason: str | None = Field(default=None, max_length=200)
 
 
 class DevWorkIn(BaseModel):
-    action: str
-    description: str
-    file_path: Optional[str] = None
+    action: str = Field(max_length=200)
+    description: str = Field(max_length=MAX_TEXT)
+    file_path: str | None = Field(default=None, max_length=4096)
 
 
 class IdeaIn(BaseModel):
-    content: str
-    category: str = "idea"
+    content: str = Field(max_length=MAX_TEXT)
+    category: str = Field(default="idea", max_length=200)
 
 
 class CrashIn(BaseModel):
-    error_type: str
-    error_message: Optional[str] = None
-    context_before: Optional[str] = None
-    recovery_prompt: Optional[str] = None
-    session_id: Optional[int] = None
+    error_type: str = Field(max_length=200)
+    error_message: str | None = Field(default=None, max_length=MAX_TEXT)
+    context_before: str | None = Field(default=None, max_length=MAX_TEXT)
+    recovery_prompt: str | None = Field(default=None, max_length=MAX_TEXT)
+    session_id: int | None = None
+
+
+class ObservationIn(BaseModel):
+    observation_type: str = Field(min_length=1, max_length=200)
+    detail: str = Field(max_length=MAX_TEXT)
+    severity: str = Field(default="info", max_length=32)
+    action_taken: str | None = Field(default=None, max_length=MAX_TEXT)
 
 
 class LRCIn(BaseModel):
-    name: str
-    lrc_type: str = "project"
-    description: Optional[str] = None
-    state: Optional[str] = None
-    priority: int = 5
-    confirmed_by: str = "user"
+    name: str = Field(min_length=1, max_length=200)
+    lrc_type: Literal["project", "issue"] = "project"
+    description: str | None = Field(default=None, max_length=MAX_TEXT)
+    state: str | None = Field(default=None, max_length=MAX_TEXT)
+    priority: int = Field(default=5, ge=0, le=10)
+    confirmed_by: str = Field(default="user", max_length=200)
+    keywords: list[str] | None = Field(default=None, max_length=50)
 
 
 class LRCUpdateIn(BaseModel):
-    description: Optional[str] = None
-    state: Optional[str] = None
-    priority: Optional[int] = None
-    status: Optional[str] = None
-    known_fixes: Optional[list] = None
-    end_date: Optional[str] = None
-    end_condition: Optional[str] = None
+    description: str | None = Field(default=None, max_length=MAX_TEXT)
+    state: str | None = Field(default=None, max_length=MAX_TEXT)
+    priority: int | None = Field(default=None, ge=0, le=10)
+    status: str | None = Field(default=None, min_length=1, max_length=32)
+    known_fixes: list | None = Field(default=None, max_length=500)
+    end_date: str | None = Field(default=None, max_length=64)
+    end_condition: str | None = Field(default=None, max_length=2000)
+    keywords: list[str] | None = Field(default=None, max_length=50)
 
 
 class LRCIdeaIn(BaseModel):
-    content: str
-    source: str = "bot"
+    content: str = Field(max_length=MAX_TEXT)
+    source: str = Field(default="bot", max_length=200)
 
 
 class LRCFixIn(BaseModel):
-    fix_description: str
-    outcome: str  # 'failed', 'partial', 'unknown'
-    tried_at: Optional[str] = None
+    fix_description: str = Field(max_length=MAX_TEXT)
+    outcome: str = Field(max_length=200)  # e.g. 'failed', 'partial', 'unknown'
+    tried_at: str | None = Field(default=None, max_length=64)
 
 
 class LRCCandidatePromoteIn(BaseModel):
-    lrc_type: str = "project"
-    confirmed_by: str = "user"
+    lrc_type: Literal["project", "issue"] = "project"
+    confirmed_by: str = Field(default="user", max_length=200)
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
@@ -330,8 +434,9 @@ def health():
 def post_turn(body: TurnIn):
     conn = get_db()
     try:
-        if body.session_id:
+        if body.session_id is not None:
             session_id = body.session_id
+            require_session(conn, session_id)
         else:
             session_id = ensure_active_session(conn)
 
@@ -343,7 +448,7 @@ def post_turn(body: TurnIn):
             )
 
         token_estimate = len(body.content) // 4
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
 
         conn.execute(
             "INSERT INTO turns (session_id, ts, role, content, token_estimate, source) VALUES (?, ?, ?, ?, ?, ?)",
@@ -362,7 +467,7 @@ def post_turn(body: TurnIn):
 
 
 @app.post("/sessions/new")
-def new_session(body: SessionNewIn = None):
+def new_session(body: SessionNewIn | None = None):
     conn = get_db()
     try:
         # Close any active session first
@@ -370,11 +475,11 @@ def new_session(body: SessionNewIn = None):
         if active:
             conn.execute(
                 "UPDATE sessions SET status='closed', ended_at=?, end_reason='superseded' WHERE id=?",
-                (datetime.utcnow().isoformat(), active)
+                (utcnow_iso(), active)
             )
             conn.commit()
 
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         claude_id = (body.claude_session_id if body else None)
         cur = conn.execute(
             "INSERT INTO sessions (started_at, status, claude_session_id) VALUES (?, 'active', ?)",
@@ -395,7 +500,7 @@ def close_session(body: SessionCloseIn):
             return {"ok": False, "message": "No active session"}
         conn.execute(
             "UPDATE sessions SET status='closed', ended_at=?, end_reason=?, error_details=? WHERE id=?",
-            (datetime.utcnow().isoformat(), body.reason, body.error_details, active)
+            (utcnow_iso(), body.reason, body.error_details, active)
         )
         conn.commit()
         return {"ok": True, "closed_session_id": active}
@@ -422,7 +527,7 @@ def update_active_claude_id(body: ActiveClaudeIdIn):
 
 
 @app.get("/sessions")
-def list_sessions(limit: int = 20):
+def list_sessions(limit: LimitQuery = 20):
     conn = get_db()
     try:
         rows = conn.execute(
@@ -509,6 +614,7 @@ def set_summary(session_id: int, body: SummaryIn):
 def add_dev_work(session_id: int, body: DevWorkIn):
     conn = get_db()
     try:
+        require_session(conn, session_id)
         conn.execute(
             "INSERT INTO dev_work (session_id, action, description, file_path) VALUES (?, ?, ?, ?)",
             (session_id, body.action, body.description, body.file_path)
@@ -523,6 +629,7 @@ def add_dev_work(session_id: int, body: DevWorkIn):
 def add_idea(session_id: int, body: IdeaIn):
     conn = get_db()
     try:
+        require_session(conn, session_id)
         conn.execute(
             "INSERT INTO ideas (session_id, content, category) VALUES (?, ?, ?)",
             (session_id, body.content, body.category)
@@ -549,7 +656,7 @@ def get_summary(session_id: int):
 def log_crash(body: CrashIn):
     conn = get_db()
     try:
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         session_id = body.session_id
         if session_id is None:
             session_id = get_active_session_id(conn)
@@ -564,7 +671,7 @@ def log_crash(body: CrashIn):
 
 
 @app.get("/crashes")
-def list_crashes(limit: int = 50, unrecovered_only: bool = False):
+def list_crashes(limit: LimitQuery = 50, unrecovered_only: bool = False):
     conn = get_db()
     try:
         if unrecovered_only:
@@ -584,24 +691,28 @@ def list_crashes(limit: int = 50, unrecovered_only: bool = False):
 def mark_crash_recovered(crash_id: int):
     conn = get_db()
     try:
-        conn.execute("UPDATE crashes SET recovered=1 WHERE id=?", (crash_id,))
+        cur = conn.execute("UPDATE crashes SET recovered=1 WHERE id=?", (crash_id,))
         conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Crash not found")
         return {"ok": True}
     finally:
         conn.close()
 
 
 @app.get("/search")
-def search(q: str = Query(..., min_length=1), limit: int = 20):
+def search(q: Annotated[str, Query(min_length=1, max_length=500)], limit: LimitQuery = 20):
     conn = get_db()
     try:
-        pattern = f"%{q}%"
+        # Substring match; % and _ in q are escaped so they match literally.
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
 
         # Search turns
         turns = conn.execute(
             """SELECT t.*, s.started_at, s.title as session_title, s.status as session_status
                FROM turns t JOIN sessions s ON t.session_id=s.id
-               WHERE t.content LIKE ? ORDER BY t.id DESC LIMIT ?""",
+               WHERE t.content LIKE ? ESCAPE '\\' ORDER BY t.id DESC LIMIT ?""",
             (pattern, limit)
         ).fetchall()
 
@@ -609,7 +720,7 @@ def search(q: str = Query(..., min_length=1), limit: int = 20):
         dev_rows = conn.execute(
             """SELECT d.*, s.started_at, s.title as session_title
                FROM dev_work d JOIN sessions s ON d.session_id=s.id
-               WHERE d.description LIKE ? ORDER BY d.id DESC LIMIT ?""",
+               WHERE d.description LIKE ? ESCAPE '\\' ORDER BY d.id DESC LIMIT ?""",
             (pattern, limit)
         ).fetchall()
 
@@ -617,7 +728,7 @@ def search(q: str = Query(..., min_length=1), limit: int = 20):
         idea_rows = conn.execute(
             """SELECT i.*, s.started_at, s.title as session_title
                FROM ideas i JOIN sessions s ON i.session_id=s.id
-               WHERE i.content LIKE ? ORDER BY i.id DESC LIMIT ?""",
+               WHERE i.content LIKE ? ESCAPE '\\' ORDER BY i.id DESC LIMIT ?""",
             (pattern, limit)
         ).fetchall()
 
@@ -652,23 +763,27 @@ def search(q: str = Query(..., min_length=1), limit: int = 20):
 
 
 @app.get("/context")
-def get_context(source: str = "unknown", max_tokens: int = 4000):
+def get_context(
+    source: Annotated[str, Query(max_length=200)] = "unknown",
+    max_tokens: Annotated[int, Query(ge=1, le=1_000_000)] = 4000,
+):
     """
-    Universal context endpoint — any AI calls this on startup to get fully loaded.
+    Context endpoint: a client calls this on startup to load stored context.
     Returns profile, memory, recent session summaries, active projects, and last turn.
     """
     conn = get_db()
     try:
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
+        memory_dir = config.memory_dir()
 
         # ── Read flat memory files ─────────────────────────────────────────────
         profile = ""
-        user_file = MEMORY_DIR / "USER.md"
+        user_file = memory_dir / "USER.md"
         if user_file.exists():
             profile = user_file.read_text().strip()
 
         preferences = []
-        memory_file = MEMORY_DIR / "MEMORY.md"
+        memory_file = memory_dir / "MEMORY.md"
         if memory_file.exists():
             for line in memory_file.read_text().splitlines():
                 line = line.strip()
@@ -731,14 +846,7 @@ def get_context(source: str = "unknown", max_tokens: int = 4000):
         ).fetchall()
         lrcs = []
         for row in lrc_rows:
-            d = dict(row)
-            if d.get("known_fixes"):
-                try:
-                    d["known_fixes"] = json.loads(d["known_fixes"])
-                except (json.JSONDecodeError, TypeError):
-                    d["known_fixes"] = []
-            else:
-                d["known_fixes"] = []
+            d = lrc_row_to_dict(row)
             idea_rows = conn.execute(
                 "SELECT content, created_at FROM lrc_ideas WHERE lrc_id=? ORDER BY created_at DESC LIMIT 10",
                 (d["id"],)
@@ -746,17 +854,18 @@ def get_context(source: str = "unknown", max_tokens: int = 4000):
             d["recent_ideas"] = [dict(r) for r in idea_rows]
             lrcs.append(d)
 
-        # ── Rough token estimate ──────────────────────────────────────────────
-        payload_text = profile + " ".join(preferences) + json.dumps(recent_sessions) + json.dumps(active_projects) + json.dumps(lrcs)
-        token_estimate = len(payload_text) // 4
+        # ── Rough token estimate (4 characters per token) ─────────────────────
+        def estimate(prefs: list) -> int:
+            text = (profile + " ".join(prefs) + json.dumps(recent_sessions)
+                    + json.dumps(active_projects) + json.dumps(lrcs))
+            return len(text) // 4
 
-        # ── Truncate preferences if over max_tokens ───────────────────────────
-        if token_estimate > max_tokens and preferences:
-            # Keep trimming preferences until under budget
-            while token_estimate > max_tokens and len(preferences) > 1:
-                preferences = preferences[:-5]
-                payload_text = profile + " ".join(preferences) + json.dumps(recent_sessions) + json.dumps(lrcs)
-                token_estimate = len(payload_text) // 4
+        # ── Drop the newest preferences, 5 at a time, while over max_tokens ───
+        # Only preferences are trimmed, so the result can still exceed max_tokens.
+        token_estimate = estimate(preferences)
+        while token_estimate > max_tokens and len(preferences) > 1:
+            preferences = preferences[:-5]
+            token_estimate = estimate(preferences)
 
         # ── Log this retrieval ────────────────────────────────────────────────
         conn.execute(
@@ -781,7 +890,7 @@ def get_context(source: str = "unknown", max_tokens: int = 4000):
 
 
 @app.get("/observations")
-def list_observations(limit: int = 50, observation_type: Optional[str] = None):
+def list_observations(limit: LimitQuery = 50, observation_type: str | None = None):
     conn = get_db()
     try:
         if observation_type:
@@ -799,13 +908,13 @@ def list_observations(limit: int = 50, observation_type: Optional[str] = None):
 
 
 @app.post("/observations")
-def post_observation(body: dict):
+def post_observation(body: ObservationIn):
     conn = get_db()
     try:
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         conn.execute(
             "INSERT INTO observations (ts, observation_type, detail, severity, action_taken) VALUES (?, ?, ?, ?, ?)",
-            (now, body.get("observation_type"), body.get("detail"), body.get("severity", "info"), body.get("action_taken"))
+            (now, body.observation_type, body.detail, body.severity, body.action_taken)
         )
         conn.commit()
         return {"ok": True}
@@ -834,17 +943,7 @@ def list_lrcs():
         rows = conn.execute(
             "SELECT * FROM lrc WHERE status='active' ORDER BY priority DESC"
         ).fetchall()
-        lrcs = []
-        for row in rows:
-            d = dict(row)
-            if d.get("known_fixes"):
-                try:
-                    d["known_fixes"] = json.loads(d["known_fixes"])
-                except (json.JSONDecodeError, TypeError):
-                    d["known_fixes"] = []
-            else:
-                d["known_fixes"] = []
-            lrcs.append(d)
+        lrcs = [lrc_row_to_dict(row) for row in rows]
         return {"lrcs": lrcs}
     finally:
         conn.close()
@@ -857,14 +956,7 @@ def get_lrc(lrc_id: int):
         row = conn.execute("SELECT * FROM lrc WHERE id=?", (lrc_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="LRC not found")
-        d = dict(row)
-        if d.get("known_fixes"):
-            try:
-                d["known_fixes"] = json.loads(d["known_fixes"])
-            except (json.JSONDecodeError, TypeError):
-                d["known_fixes"] = []
-        else:
-            d["known_fixes"] = []
+        d = lrc_row_to_dict(row)
         # Linked sessions
         session_rows = conn.execute(
             """SELECT ls.relevance_note, s.id, s.title, s.started_at, s.ended_at
@@ -888,12 +980,17 @@ def get_lrc(lrc_id: int):
 def create_lrc(body: LRCIn):
     conn = get_db()
     try:
-        now = datetime.utcnow().isoformat()
-        cur = conn.execute(
-            """INSERT INTO lrc (name, lrc_type, description, state, priority, confirmed_by, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (body.name, body.lrc_type, body.description, body.state, body.priority, body.confirmed_by, now, now)
-        )
+        now = utcnow_iso()
+        try:
+            cur = conn.execute(
+                """INSERT INTO lrc
+                   (name, lrc_type, description, state, priority, confirmed_by, keywords, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (body.name, body.lrc_type, body.description, body.state, body.priority,
+                 body.confirmed_by, encode_keywords(body.keywords), now, now)
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail=f"LRC '{body.name}' already exists") from None
         conn.commit()
         return {"ok": True, "id": cur.lastrowid}
     finally:
@@ -907,7 +1004,7 @@ def update_lrc(lrc_id: int, body: LRCUpdateIn):
         row = conn.execute("SELECT * FROM lrc WHERE id=?", (lrc_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="LRC not found")
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         updates = {"updated_at": now}
         if body.description is not None:
             updates["description"] = body.description
@@ -923,6 +1020,9 @@ def update_lrc(lrc_id: int, body: LRCUpdateIn):
             updates["end_date"] = body.end_date
         if body.end_condition is not None:
             updates["end_condition"] = body.end_condition
+        if body.keywords is not None:
+            updates["keywords"] = encode_keywords(body.keywords)
+        # Column names come from the fixed keys above, never from the request.
         set_clause = ", ".join(f"{k}=?" for k in updates)
         values = list(updates.values()) + [lrc_id]
         conn.execute(f"UPDATE lrc SET {set_clause} WHERE id=?", values)
@@ -946,9 +1046,9 @@ def add_lrc_fix(lrc_id: int, body: LRCFixIn):
         fixes.append({
             "description": body.fix_description,
             "outcome": body.outcome,
-            "tried_at": body.tried_at or datetime.utcnow().isoformat(),
+            "tried_at": body.tried_at or utcnow_iso(),
         })
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         conn.execute(
             "UPDATE lrc SET known_fixes=?, updated_at=? WHERE id=?",
             (json.dumps(fixes), now, lrc_id)
@@ -1002,8 +1102,8 @@ def promote_lrc_candidate(candidate_id: int, body: LRCCandidatePromoteIn):
         ).fetchone()
         if not cand:
             raise HTTPException(status_code=404, detail="Candidate not found")
-        now = datetime.utcnow().isoformat()
-        cur = conn.execute(
+        now = utcnow_iso()
+        conn.execute(
             """INSERT OR IGNORE INTO lrc (name, lrc_type, confirmed_by, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?)""",
             (cand["topic"], body.lrc_type, body.confirmed_by, now, now)
@@ -1012,7 +1112,9 @@ def promote_lrc_candidate(candidate_id: int, body: LRCCandidatePromoteIn):
             "UPDATE lrc_candidates SET promoted=1 WHERE id=?", (candidate_id,)
         )
         conn.commit()
-        return {"ok": True, "lrc_id": cur.lastrowid}
+        # If an LRC with this name already existed, return that one.
+        lrc = conn.execute("SELECT id FROM lrc WHERE name=?", (cand["topic"],)).fetchone()
+        return {"ok": True, "lrc_id": lrc["id"]}
     finally:
         conn.close()
 
@@ -1021,10 +1123,12 @@ def promote_lrc_candidate(candidate_id: int, body: LRCCandidatePromoteIn):
 def dismiss_lrc_candidate(candidate_id: int):
     conn = get_db()
     try:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE lrc_candidates SET promoted=2 WHERE id=?", (candidate_id,)
         )
         conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Candidate not found")
         return {"ok": True}
     finally:
         conn.close()
@@ -1032,4 +1136,4 @@ def dismiss_lrc_candidate(candidate_id: int):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8766)
+    uvicorn.run(app, host=config.host(), port=config.port())

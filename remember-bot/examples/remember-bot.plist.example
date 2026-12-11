@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example launchd agent (macOS) that keeps the server running.
+  Replace every /ABSOLUTE/PATH/TO placeholder, copy the file to
+  ~/Library/LaunchAgents/remember-bot.plist and load it with
+  `launchctl load ~/Library/LaunchAgents/remember-bot.plist`.
+  observer.py, tuner.py and session_agent.py can be scheduled the same way
+  with StartCalendarInterval / StartInterval, or from cron.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>remember-bot</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/ABSOLUTE/PATH/TO/remember-bot/.venv/bin/python</string>
+        <string>/ABSOLUTE/PATH/TO/remember-bot/server.py</string>
+    </array>
+    <key>WorkingDirectory</key><string>/ABSOLUTE/PATH/TO/remember-bot</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>REMEMBER_BOT_HOST</key><string>127.0.0.1</string>
+        <key>REMEMBER_BOT_PORT</key><string>8766</string>
+    </dict>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardOutPath</key><string>/ABSOLUTE/PATH/TO/logs/remember-bot.log</string>
+    <key>StandardErrorPath</key><string>/ABSOLUTE/PATH/TO/logs/remember-bot.error.log</string>
+</dict>
+</plist>
