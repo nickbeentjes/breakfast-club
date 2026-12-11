@@ -1,5 +1,7 @@
 # Breakfast Club
 
+[![CI](https://github.com/nickbeentjes/breakfast-club/actions/workflows/ci.yml/badge.svg)](https://github.com/nickbeentjes/breakfast-club/actions/workflows/ci.yml)
+
 An MCP server that serves one person's identity profile (persona, skills,
 projects, values) to AI assistants, so that a new session does not start
 without context. The profile is stored in MongoDB Atlas, one document per
@@ -244,7 +246,7 @@ database or API key:
 | `npm run seed` writing to MongoDB with real embeddings | **Not verified** (no MongoDB or OpenAI key) |
 | `identity_context`, `projects_list`, `identity_query` against real data, including vector search | **Not verified**; only their pure logic and the error path without `MONGODB_URI` are tested |
 | Claude Desktop connection | **Not verified** |
-| The GitHub Actions workflow | **Not run yet** |
+| The GitHub Actions workflow | Verified: passes on GitHub-hosted runners (MCP server and chatbot worker on Node 20 and 22, remember-bot on Python 3.11 and 3.12) |
 
 The automated tests contain no fakes of MongoDB or OpenAI; the tests that
 would need them are marked as skipped, with the reason.
