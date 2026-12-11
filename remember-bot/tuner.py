@@ -313,11 +313,12 @@ def git_commit(message: str):
         )
         if result.returncode == 0:
             print(f"[tuner] Git commit: {message}")
-            # Push
-            subprocess.run(
-                ["git", "push"],
-                cwd=str(REMEMBER_BOT_DIR), capture_output=True
-            )
+            # Push only when explicitly enabled (off by default)
+            if os.environ.get("REMEMBER_TUNER_PUSH") == "1":
+                subprocess.run(
+                    ["git", "push"],
+                    cwd=str(REMEMBER_BOT_DIR), capture_output=True
+                )
         else:
             print(f"[tuner] Git commit failed: {result.stderr}")
     except Exception as e:
