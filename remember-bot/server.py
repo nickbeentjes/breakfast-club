@@ -7,6 +7,7 @@ Runs on http://127.0.0.1:8766
 
 import sqlite3
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -15,7 +16,7 @@ from fastapi import FastAPI, Query, HTTPException
 from pydantic import BaseModel
 
 DB_PATH = Path(__file__).parent / "remember.db"
-MEMORY_DIR = Path("/Users/kees/.nick/memory")
+MEMORY_DIR = Path(os.environ.get("NICK_MEMORY_DIR") or Path.home() / ".nick" / "memory")
 
 # ── DB init ────────────────────────────────────────────────────────────────────
 

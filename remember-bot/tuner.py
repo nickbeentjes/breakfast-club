@@ -13,6 +13,7 @@ Commits changes to git and sends Telegram summary.
 """
 
 import json
+import os
 import re
 import subprocess
 import sqlite3
@@ -22,12 +23,13 @@ from pathlib import Path
 
 RB_BASE = "http://127.0.0.1:8766"
 DB_PATH = Path(__file__).parent / "remember.db"
-MEMORY_DIR = Path("/Users/kees/.nick/memory")
+MEMORY_DIR = Path(os.environ.get("NICK_MEMORY_DIR") or Path.home() / ".nick" / "memory")
 MEMORY_FILE = MEMORY_DIR / "MEMORY.md"
-BOT_TOKEN = "8744181775:AAFo0IYt8DghDnXcJFxeP5xKeP7wwHoineM"
-KEES_CHAT_ID = 8664999274
-CLAUDE_BIN = "/Users/kees/.local/bin/claude"
-NICK_WORK_DIR = "/Users/kees/.nick"
+from local_secrets import get_secret
+BOT_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
+KEES_CHAT_ID = int(get_secret("TELEGRAM_CHAT_ID"))
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or str(Path.home() / ".local" / "bin" / "claude")
+NICK_WORK_DIR = os.environ.get("NICK_WORK_DIR") or str(Path.home() / ".nick")
 REMEMBER_BOT_DIR = Path(__file__).parent
 CHANGELOG_FILE = REMEMBER_BOT_DIR / "CHANGELOG.md"
 

@@ -11,6 +11,7 @@ Detects:
 """
 
 import json
+import os
 import sqlite3
 import re
 import urllib.request
@@ -76,9 +77,10 @@ def _load_telegram_creds():
     try:
         import importlib.util, sys
         spec = importlib.util.spec_from_file_location("bot_cfg", Path(__file__).parent.parent.parent / "bot.py")
-        # Just hardcode — same values as bot.py
-        TELEGRAM_TOKEN = "8744181775:AAFo0IYt8DghDnXcJFxeP5xKeP7wwHoineM"
-        TELEGRAM_CHAT_ID = 8664999274
+        # Environment first, then the shared secrets file (see local_secrets.py)
+        from local_secrets import get_secret
+        TELEGRAM_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
+        TELEGRAM_CHAT_ID = int(get_secret("TELEGRAM_CHAT_ID"))
     except Exception:
         pass
 
@@ -224,7 +226,7 @@ def detect_project_threads(conn, since_long: datetime):
     for phrase, session_ids in top:
         # Check if a project_state file already exists for this
         sanitized = re.sub(r"[^\w]", "_", phrase.lower())
-        project_file = Path("/Users/kees/.nick/memory") / f"project_state_{sanitized}.md"
+        project_file = Path(os.environ.get("NICK_MEMORY_DIR") or Path.home() / ".nick" / "memory") / f"project_state_{sanitized}.md"
         already_exists = project_file.exists()
 
         detail = (
