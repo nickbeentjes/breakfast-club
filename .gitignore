@@ -1,11 +1,37 @@
+# Dependencies and build output
 node_modules/
 build/
-.env
+dist/
+coverage/
 *.tgz
-*.tar.gz
-# personal identity data — keep local
-seed-data/nick-identity.json
-seed-data/*-identity.json
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.wrangler/
+
+# Real identity data stays local; only the fictional example is tracked
+seed-data/*.json
 !seed-data/example-identity.json
-# GSD planning artifacts
-breakfast-club/
+
+# Planning notes
+.planning/
+
+# Python (remember-bot)
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
+# Local databases and generated logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+remember-bot/tuner-log.md
+*.log
+
+.DS_Store
